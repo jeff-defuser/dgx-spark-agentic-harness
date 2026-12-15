@@ -1,0 +1,31 @@
+# Merge into ~/.hermes/config.yaml (leaves your main frontier orchestrator untouched)
+providers:
+  local-spark:
+    base_url: http://127.0.0.1:8000/v1
+    key_env: QWEN_LOCAL_API_KEY
+    api_mode: codex_responses
+    models:
+      - Qwen4-35B-A3B
+
+plugins:
+  enabled:
+    - advanced-delegation
+
+delegation:
+  # Raise from Hermes's default of 2 so scheduled cronjobs and --oneshot batch jobs
+  # can spawn multi-wave episodic local-exec batches freely:
+  oneshot_max_children: 64
+  backend: model_map
+  backends:
+    model_map:
+      options:
+        - name: local-exec
+          description: "Free local Qwen4 35B on DGX Spark (thinking off, fast); routine episodic batch execution, running verified helper scripts, mechanical file/data transforms, and low-churn dirty work."
+          provider: local-spark
+          model: Qwen4-35B-A3B
+          reasoning_effort: none
+        - name: local
+          description: "Free local Qwen4 35B on DGX Spark (thinking high); initial helper-script authoring (<90 lines), debugging, investigation, private/offline reasoning, and stateless blind diff review."
+          provider: local-spark
+          model: Qwen4-35B-A3B
+          reasoning_effort: high

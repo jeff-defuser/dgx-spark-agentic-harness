@@ -1,4 +1,4 @@
-# DGX Spark Long-Horizon Agentic Harness (`v0.5`)
+# DGX Spark Long-Horizon Agentic Harness (`v0.5.1`)
 
 <p align="center">
   <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.zh-TW.md">繁體中文</a>
@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
-  <img src="https://img.shields.io/badge/Version-v0.5.0-goldenrod.svg" alt="Version: v0.5.0">
+  <img src="https://img.shields.io/badge/Version-v0.5.1-goldenrod.svg" alt="Version: v0.5.1">
   <img src="https://img.shields.io/badge/Hardware-NVIDIA%20DGX%20Spark%20(GB10%20sm__121a)-76B900.svg" alt="Hardware: NVIDIA DGX Spark GB10">
   <img src="https://img.shields.io/badge/Model-Qwen4--35B--A3B--FP8-purple.svg" alt="Model: Qwen4-35B-A3B-FP8">
 </p>
@@ -38,6 +38,19 @@ This repository packages our **4-track deterministic Canary/Poison-Pill Soak Sui
    - Wiping chat history after every committed item ("Ralph Loop" + Lint-on-Edit + atomic idempotent `submit_item`) kept peak context under **`13.8K` tokens** (`0` compactions) vs. `55.6K` in persistent sessions (`Arm E`, which dropped to `88.67%` compliance due to `52K` attention dilution).
    - **`G_ralph_hybrid_fast`** (`thinking=on` on `12%` design/error turns, `thinking=off` on `88%` routine execution turns) achieved **`100/100` completion, `100.0%` compliance (`4/4` canary cells), and `43%` fewer output tokens** than `100%` `thinking=on` (`F_ralph_aci`, `92.85%`), preventing over-reasoning code churn on already-working scripts.
    - **`H_poteto_mode`** (12-line Just-in-Time Playbook + Evidence-Before-Edit + Stateless Fresh-Context Blind Judge, inspired by Lauren Tan's `@poteto` / `pstack`) achieved **`100.0%` compliance across `4/4` canary cells** (intercepting `16` semantic script defects on untested ETL schemas) and the fastest single-track runtime (`425.4s` on 25 bilingual forensic cases).
+4. **Beyond-Limit Live Pi & Hermes Validation (`v0.5.1` — `504K` Context Probe & `c=16` 3-Client Storm):**
+   - **Half-Million-Token Overload Probe:** Pushing a single un-harnessed `Qwen4-35B-A3B` loop across `40` operational logs reached **`504,117` peak context tokens** (`6.04M` cached tokens read across `22` turns / `85` tool calls in `212s` with **`0` V2.31 engine errors** and **`23/23` exact critical-node retrieval**), while un-assisted mental addition across `504K` tokens drifted (`16,042` vs `26,831`). Our `v0.5.1` harnessed `worker-q4-exec` solved the exact same `40` logs in **`26s` (`8.1×` faster)** at **`6,085` peak tokens (`83×` smaller KV footprint)** with **`0` error**.
+   - **Simultaneous `c=16` Storm Across Pi (`c=8`), Local Hermes, and NAS Hermes (`c=4`):** Across `34` minutes of continuous `94%–96%` GB10 saturation (`62 °C` peak, `42.45 W` peak, **`0.0 MiB` swap**), all three clients finished with `0` HTTP/tool errors (`10/10` public + hidden unit tests on a 6-module Python bugfix; `100%` Oracle match on poisoned `gzip+base64` envelopes) and uncovered two edge limits permanently hardened in **`v0.5.1`**:
+     1. **Spec-First Judge Anti-Anchoring:** Prevents a Blind Judge from adopting an unrequested filter comment written inside worker code (*Judge must derive its check from the spec BEFORE reading worker code*).
+     2. **Single-Unit `<= 12`-Turn Stop-on-Green, Quoted `<< 'PY'` Heredocs & `oneshot_max_children: 64`:** Eliminates bash `$`-expansion heredoc retries above `55K` context and unlocks multi-wave subagent fan-out in Hermes `--oneshot` / `cronjob` runs.
+
+---
+
+## Ready-to-Use Pi & Hermes Templates (`templates/`)
+
+Drop-in `v0.5.1` configurations that leave your default flagship cloud model untouched:
+- **Pi (`~/.pi/agent/`):** [`templates/pi/models.qwen4.snippet.json`](templates/pi/models.qwen4.snippet.json), [`worker-q4-high.md`](templates/pi/agents/worker-q4-high.md), [`worker-q4-exec.md`](templates/pi/agents/worker-q4-exec.md), [`worker-q4-judge.md`](templates/pi/agents/worker-q4-judge.md), and [`skills/local-qwen-long-jobs/SKILL.md`](templates/pi/skills/local-qwen-long-jobs/SKILL.md).
+- **Hermes (`~/.hermes/` & NAS container):** [`templates/hermes/config.model_map.snippet.yaml`](templates/hermes/config.model_map.snippet.yaml) (`local-exec` @ `reasoning_effort: none`, `local` @ `reasoning_effort: high`, `oneshot_max_children: 64`) and [`skills/local-qwen-long-jobs/SKILL.md`](templates/hermes/skills/local-qwen-long-jobs/SKILL.md).
 
 ---
 
@@ -70,11 +83,12 @@ uv run pytest -q
 
 ## Documentation & Raw Empirical Receipts
 
-- **First-Principles Long-Horizon Harness Guide (`v0.5`):** [English](docs/long-horizon-agentic-harness-v05.md) · [简体中文](docs/long-horizon-agentic-harness-v05.zh-CN.md) · [繁體中文](docs/long-horizon-agentic-harness-v05.zh-TW.md)
+- **First-Principles Long-Horizon Harness Guide (`v0.5.1`):** [English](docs/long-horizon-agentic-harness-v05.md) · [简体中文](docs/long-horizon-agentic-harness-v05.zh-CN.md) · [繁體中文](docs/long-horizon-agentic-harness-v05.zh-TW.md)
 - **Raw Benchmark Receipts (`docs/receipts/`):**
   - [640-Item `c=4` Baseline Soak (`1.56h`, `4,121` tool turns)](docs/receipts/v05_baseline_640_soak_report.md)
   - [Round-1 `A / B / C / D` Tournament (`400` items)](docs/receipts/v05_round1_abcd_tournament_report.md)
   - [Round-2 `E / F / G / H` Architecture Tournament (`400` items)](docs/receipts/v05_round2_efgh_tournament_report.md)
+  - [`v0.5.1` Live Pi & Hermes Validation + `504K`-Context / `c=16` Beyond-Limit Stress Report](docs/receipts/v051_beyond_limit_stress_report.md)
 
 ---
 

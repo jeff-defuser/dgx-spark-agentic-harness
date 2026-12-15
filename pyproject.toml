@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dgx-spark-agentic-harness"
-version = "0.5.0"
+version = "0.5.1"
 description = "Multi-hour autonomous agentic soak benchmark & 8-arm harness architecture suite (Model + Surgical V2.31 Engine + Harness) for Qwen4-35B-A3B-FP8 on NVIDIA DGX Spark (GB10)"
 readme = "README.md"
 license = { file = "LICENSE" }

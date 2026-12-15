@@ -152,3 +152,19 @@ uv run python scripts/run_abcd_tournament.py --mode tournament --rounds 4 --item
 # 4. 第二輪 4x4 拉丁方進階架構對照賽（Arms E/F/G/H，共 400 題）
 uv run python scripts/run_efgh_tournament.py --rounds 4 --items-per-cell 25
 ```
+
+---
+
+## 7. `v0.5.1` Pi 與本機/NAS Hermes 實機部署及極限破限壓測結論
+
+在 `v0.5.0` 發布後，我們將分角色子代理方案實際部署至 **Pi**（`worker-q4-high`、`worker-q4-judge`、`worker-q4-exec`）以及 **本機與 NAS 容器 Hermes**（`model_map` 路由 `local` 高思考 + `local-exec` 關思考），並完成了兩項極限壓測（[原始戰報](receipts/v051_beyond_limit_stress_report.md)）：
+
+1. **`504,117` Token 單代理破限測試 vs `v0.5.1` Harness（`40` 份故障日誌）：**
+   - 停用 `bash` 強制單個 `Qwen4-35B-A3B` 工作階段連讀全部 `40` 份日誌，峰值上下文推至 **`504,117` Token**（`22` 輪 / `85` 次工具呼叫累計命中讀取 `603.8 萬` 快取 Token，耗時 `212s`），**V2.31 引擎全程 `0` 報錯**且 `23/23` 個故障節點 **100% 找對**，證實半百萬上下文檢索與底層算子完全穩定；但 `3B` 喚醒參數跨 `504K` 視窗心算 120 個整數發生漏算（`16,042` vs `26,831`）。
+   - 啟用 `v0.5.1` 規則的 `worker-q4-exec` 處理同一批日誌僅耗時 **`26s`（快 `8.1` 倍）**，峰值上下文 **`6,085` Token（縮小 `83` 倍）**，結果 **零誤差**。
+2. **`34` 分鐘三端 `c=16` 同時滿載並行風暴（Pi `c=8` + 本機 Hermes 6 模組修 Bug + NAS Hermes `c=4`）：**
+   - GB10 持續保持 `94%–96%` 利用率（最高 `62 °C`、`42.45 W`、**全程 `0.0 MiB` Swap**），三端 `0` 通訊/JSON 解析失敗；本機 Hermes 一次通過 `7/7` 公開單測與 `3/3` 隱藏邊界單測；NAS `c=4` 下毒壓縮信封資料 100% 對齊真值。
+   - 針對極限壓測暴露出的三個真實邊界問題，已在 **`v0.5.1`**（開箱即用範本見 [`../templates/pi/`](../templates/pi/) 與 [`../templates/hermes/`](../templates/hermes/)）中完成固化並回歸驗證：
+     - **盲審強制先讀文件反錨定（Spec-First Anti-Anchoring）：** 盲審員必須先依據需求文件寫出獨立驗算腳本，最後才讀工人程式碼，把工人程式碼註解一律視為待質疑宣稱（實機回歸測試一次揪出第 `71` 行自創的 `paid/open` 過濾與漏計的 `79` 筆記錄）。
+     - **單樣本 `<= 12` 輪驗收即停與單引號 `<< 'PY'` 規範：** 防止高思考引導代理在 `> 55K` 上下文下因無引號 Heredoc 被 Bash 吞變數而空轉重試。
+     - **Hermes `delegation.oneshot_max_children: 64`：** 解除 Hermes 單次任務（`--oneshot`）與排程任務（`cronjob`）預設最多派 `2` 個子代理的限制。

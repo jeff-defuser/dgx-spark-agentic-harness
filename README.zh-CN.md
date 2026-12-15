@@ -1,4 +1,4 @@
-# DGX Spark 本地大模型长周期智能体调度框架 (`v0.5`)
+# DGX Spark 本地大模型长周期智能体调度框架 (`v0.5.1`)
 
 <p align="center">
   <a href="README.md">English</a> | <strong>简体中文</strong> | <a href="README.zh-TW.md">繁體中文</a>
@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
-  <img src="https://img.shields.io/badge/Version-v0.5.0-goldenrod.svg" alt="Version: v0.5.0">
+  <img src="https://img.shields.io/badge/Version-v0.5.1-goldenrod.svg" alt="Version: v0.5.1">
   <img src="https://img.shields.io/badge/Hardware-NVIDIA%20DGX%20Spark%20(GB10%20sm__121a)-76B900.svg" alt="Hardware: NVIDIA DGX Spark GB10">
   <img src="https://img.shields.io/badge/Model-Qwen4--35B--A3B--FP8-purple.svg" alt="Model: Qwen4-35B-A3B-FP8">
 </p>
@@ -38,6 +38,19 @@
    - 每提交完一项即销毁对话（`Ralph` 循环 + 保存即查语法 `Lint-on-Edit` + 幂等原子提交 `submit_item`），将峰值上下文控制在 **`13.8K` Token 以内**（`0` 次压缩），避免了 `55.6K` 长会话（`Arm E`，遵守率回落至 `88.67%`）的注意力稀释。
    - **`G_ralph_hybrid_fast`**（仅在 `12%` 设计/报错轮次开思考、`88%` 常规执行轮次关思考）取得 **`100/100` 完成、`100.0%` 遵守率（`4/4` 陷阱局全过）**，输出词元比全程开思考的 `F_ralph_aci`（`92.85%`）减少 **`43%`**，消除了过度推理引发的改码回归。
    - **`H_poteto_mode`**（借鉴 Lauren Tan `@poteto` / `pstack` 的 12 行按需战术卡 + 先看证据禁盲改 + 无历史空白上下文独立盲审）同样在 **`4/4` 全部赛道实现 `100.0%` 零违规**（在无单测的脏数据赛道成功拦截 `16` 次脚本逻辑缺陷），并创下单赛道最快纪录（`425.4s` 完成 25 道双语取证）。
+4. **Pi 与本地/NAS Hermes 真机极限压测（`v0.5.1` —— `504K` 超长上下文破限测试与三端 `c=16` 并发风暴）：**
+   - **半百万 Token 单子代理破限对比：** 强制单个无 Harness 的 `Qwen4-35B-A3B` 会话连读 `40` 份故障日志，峰值上下文达到 **`504,117` Token**（`22` 轮 / `85` 次工具调用累计读取 `603.8 万` 缓存 Token，`212s` 全程 **V2.31 引擎 `0` 报错**，且 `23/23` 个故障节点 **100% 精确找对**），但脱离代码工具的纯心算在 `504K` 窗口下漏算了丢包总和（`16,042` vs `26,831`）；同样 `40` 份日志由 `v0.5.1` 的 `worker-q4-exec` 执行，仅需 **`26s`（快 `8.1` 倍）**、峰值上下文 **`6,085` Token（缩小 `83` 倍）** 且 **零误差**。
+   - **Pi (`c=8`) + 本地 Hermes + NAS Hermes (`c=4`) 三端同时满载风暴：** 连续 `34` 分钟将 GB10 打满在 `94%–96%` 利用率（峰值 `62 °C`、`42.45 W`、**全程 `0.0 MiB` Swap**），三端全部 `0` 通信/解析错误完成（6 模块耦合 Python 账务 Bug 修复通过全部 `7/7` 公开单测 + `3/3` 隐藏测试；嵌套 `gzip+base64` 下毒数据审计 100% 对齐真值），并将压测抓到的两处边界隐患固化为 **`v0.5.1` 规则**：
+     1. **盲审强制先读文档反锚定（Spec-First Anti-Anchoring）：** 盲审员必须先根据需求文档写出独立验算脚本，最后才读工人代码，防止被工人代码里的脑补注释带偏。
+     2. **单样本 `<= 12` 轮验收即停、单引号 `<< 'PY'` 脚本规范与 `oneshot_max_children: 64`：** 消除 `> 55K` 上下文下无引号 Heredoc 变量展开报错空转，并解除 Hermes 定时任务（`cronjob` / `--oneshot`）默认只许派 2 个子代理的限制。
+
+---
+
+## 开箱即用的 Pi 与 Hermes 配置模板 (`templates/`)
+
+所有模板均不触碰主会话旗舰模型配置，仅在委派本地 `Qwen4-35B-A3B` 子任务时按需生效：
+- **Pi (`~/.pi/agent/`)：** [`templates/pi/models.qwen4.snippet.json`](templates/pi/models.qwen4.snippet.json)、[`worker-q4-high.md`](templates/pi/agents/worker-q4-high.md)、[`worker-q4-exec.md`](templates/pi/agents/worker-q4-exec.md)、[`worker-q4-judge.md`](templates/pi/agents/worker-q4-judge.md) 与 [`skills/local-qwen-long-jobs/SKILL.md`](templates/pi/skills/local-qwen-long-jobs/SKILL.md)。
+- **Hermes（本机与 NAS 容器）：** [`templates/hermes/config.model_map.snippet.yaml`](templates/hermes/config.model_map.snippet.yaml)（拆分 `local-exec` 关思考与 `local` 高思考，设置 `oneshot_max_children: 64`）与 [`skills/local-qwen-long-jobs/SKILL.md`](templates/hermes/skills/local-qwen-long-jobs/SKILL.md)。
 
 ---
 
@@ -70,11 +83,12 @@ uv run pytest -q
 
 ## 文档与原始实测战报
 
-- **本地大模型长周期自主执行第一性原理指南 (`v0.5`)：** [English](docs/long-horizon-agentic-harness-v05.md) · [简体中文](docs/long-horizon-agentic-harness-v05.zh-CN.md) · [繁體中文](docs/long-horizon-agentic-harness-v05.zh-TW.md)
+- **本地大模型长周期自主执行第一性原理指南 (`v0.5.1`)：** [English](docs/long-horizon-agentic-harness-v05.md) · [简体中文](docs/long-horizon-agentic-harness-v05.zh-CN.md) · [繁體中文](docs/long-horizon-agentic-harness-v05.zh-TW.md)
 - **原始实验汇总战报 (`docs/receipts/`)：**
   - [640 项 `c=4` 基线长跑报告（`1.56h`，`4,121` 轮工具调用）](docs/receipts/v05_baseline_640_soak_report.md)
   - [第一轮 `A / B / C / D` 对照赛报告（`400` 题）](docs/receipts/v05_round1_abcd_tournament_report.md)
   - [第二轮 `E / F / G / H` 架构对照赛报告（`400` 题）](docs/receipts/v05_round2_efgh_tournament_report.md)
+  - [`v0.5.1` Pi 与 Hermes 真机部署验证及 `504K` 上下文 / `c=16` 极限压测报告](docs/receipts/v051_beyond_limit_stress_report.md)
 
 ---
 

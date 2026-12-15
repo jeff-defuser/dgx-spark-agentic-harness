@@ -152,3 +152,19 @@ uv run python scripts/run_abcd_tournament.py --mode tournament --rounds 4 --item
 # 4. Round-2 4x4 Latin-Square External Architecture Tournament (Arms E/F/G/H, 400 items)
 uv run python scripts/run_efgh_tournament.py --rounds 4 --items-per-cell 25
 ```
+
+---
+
+## 7. `v0.5.1` Production Pi & Hermes Validation and Beyond-Limit Stress Findings
+
+After packaging `v0.5.0`, we deployed the split subagent architecture live into **Pi** (`worker-q4-high`, `worker-q4-judge`, `worker-q4-exec`) and **Local + Remote Containerized NAS Hermes** (`model_map` routes `local` @ `reasoning_effort: high` and `local-exec` @ `reasoning_effort: none`), then ran two adversarial stress gauntlets ([full receipt](receipts/v051_beyond_limit_stress_report.md)):
+
+1. **`504,117`-Token Single-Subagent Overload Probe vs. `v0.5.1` Harness (`40` Incident Logs):**
+   - Forcing a single un-harnessed `Qwen4-35B-A3B` loop (`bash` disabled) to read all `40` logs reached **`504,117` peak context tokens** (`6.04M` prefix-cached tokens read across `22` turns / `85` tool calls in `212s`) with **`0` V2.31 engine errors** and **`23/23` (`100%`) critical-node retrieval**, but mental summation across `120` integers failed (`16,042` vs `26,831`).
+   - The `v0.5.1` `worker-q4-exec` solved the exact same `40` logs in **`26s` (`8.1×` faster)** at **`6,085` peak tokens (`83×` smaller KV footprint)** with **`0` error**.
+2. **`34`-Minute Simultaneous 3-Client `c=16` Storm (`Pi c=8` + `Local Hermes` 6-Module Bugfix + `NAS Hermes c=4`):**
+   - Sustained `94%–96%` GB10 GPU utilization (`62 °C` peak, `42.45 W` peak, **`0.0 MiB` swap**) with `0` HTTP/tool errors, `10/10` public + hidden unit tests passing on the 6-module Python bugfix, and `100%` exact Oracle match on NAS `c=4` poisoned `gzip+base64` envelopes.
+   - Exposed and permanently closed three real production edge limits in **`v0.5.1`** (shipped in [`../templates/pi/`](../templates/pi/) and [`../templates/hermes/`](../templates/hermes/)):
+     - **Spec-First Judge Anti-Anchoring:** `worker-q4-judge` must read the spec + raw sample and write its independent verification script *before* reading worker code, treating worker inline comments as untrusted claims rather than spec rules (verified to catch an invented `if state in ("paid", "open"):` filter on line 71 in 1 shot).
+     - **Single-Unit `<= 12`-Turn Stop-on-Green & Single-Quoted `<< 'PY'` Scripts:** Prevents `reasoning: high` bootstrap workers from spinning past `55K` tokens on unquoted bash heredoc `$` expansions.
+     - **Hermes `delegation.oneshot_max_children: 64`:** Lifts Hermes's default `2`-child cap on `--oneshot` and scheduled `cronjob` runs so multi-wave `local-exec` batches fan out without restriction.
