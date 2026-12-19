@@ -1,5 +1,12 @@
 # DGX Spark 本地大模型长周期智能体调度框架 (`v0.5.1`)
 
+> **分支说明（`deepseek-v4.1-flash`）：** 本分支提供面向双机 `2× DGX Spark` **`DeepSeek-V4.1-Flash-1214`（`TensorFold-Surgical TP=2`）** 的标定模板与实测战报。`Qwen4-35B-A3B-FP8`（`Surgical V2.31`）版本请见 [`qwen4`](https://github.com/jeff-defuser/dgx-spark-agentic-harness/tree/qwen4) / [`main`](https://github.com/jeff-defuser/dgx-spark-agentic-harness/tree/main) 分支。
+>
+> **DeepSeek-V4.1-Flash 实测战报（`v0.6.0`）：** [**`96` 题 `4×4` 拉丁方验证报告（`59.8 分钟`、`912` 轮调用、非截断工具合法率 `100.0%`、双机 `0.0 MiB` Swap 增长）→**](docs/receipts/v06_dsv41_tensorfold_r2_efgh_validation_report.md)
+> - **相对 Qwen4 的 3 项标定**：并行上限 `c <= 4`（匹配 `TF_DSV41_SLOTS=4`）；`high` 思考档 `max_tokens >= 12288`（推荐 `16384`）；凡遇新格式或修改公共脚本必须升级 `high` + 盲审；批量执行按 `3–5` 项同构小批次（`< 28K–32K` 上下文）重置。
+> - **开箱即用模板**：[`templates/pi/`](templates/pi/)（`models.dsv41.snippet.json`、`worker-ds-{high,exec,judge}.md`、`local-dsv41-long-jobs`）· [`templates/hermes/`](templates/hermes/)（`config.model_map.dsv41.snippet.yaml`、`local-dsv41-long-jobs`）。
+
+
 <p align="center">
   <a href="README.md">English</a> | <strong>简体中文</strong> | <a href="README.zh-TW.md">繁體中文</a>
 </p>

@@ -1,0 +1,32 @@
+{
+  "providers": {
+    "local-spark-dsv41": {
+      "baseUrl": "http://127.0.0.1:18402/v1",
+      "api": "openai-responses",
+      "apiKey": "EMPTY",
+      "compat": {
+        "supportsDeveloperRole": false
+      },
+      "models": [
+        {
+          "id": "DeepSeek-V4.1-Flash-1214",
+          "name": "DeepSeek-V4.1-Flash-1214 (2x DGX Spark · TensorFold-Surgical TP=2, 512K ctx)",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "contextWindow": 524288,
+          "maxTokens": 32768,
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+          "thinkingLevelMap": {
+            "off": "none",
+            "minimal": null,
+            "low": "low",
+            "medium": null,
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": null
+          }
+        }
+      ]
+    }
+  }
+}

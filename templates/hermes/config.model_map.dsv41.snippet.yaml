@@ -1,0 +1,31 @@
+# Merge into ~/.hermes/config.yaml (leaves your main frontier orchestrator & Qwen4 routes untouched)
+providers:
+  local-spark-dsv41:
+    base_url: http://127.0.0.1:18402/v1
+    key_env: DSV41_LOCAL_API_KEY
+    api_mode: codex_responses
+    models:
+      - DeepSeek-V4.1-Flash-1214
+
+plugins:
+  enabled:
+    - advanced-delegation
+
+delegation:
+  # Raise from Hermes's default of 2 so scheduled cronjobs and --oneshot batch jobs
+  # can spawn multi-wave episodic local-ds-exec batches (keep active parallel wave <= 4):
+  oneshot_max_children: 64
+  backend: model_map
+  backends:
+    model_map:
+      options:
+        - name: local-ds-exec
+          description: "Free local DeepSeek-V4.1-Flash-1214 on 2x DGX Spark TensorFold (thinking off, fast); routine episodic batch execution, running verified helper scripts, mechanical file/data transforms, and low-churn dirty work (cap parallel <= 4)."
+          provider: local-spark-dsv41
+          model: DeepSeek-V4.1-Flash-1214
+          reasoning_effort: none
+        - name: local-ds
+          description: "Free local DeepSeek-V4.1-Flash-1214 on 2x DGX Spark TensorFold (thinking high); initial helper-script authoring (<150 lines), debugging, investigation, private/offline reasoning, and stateless blind diff review."
+          provider: local-spark-dsv41
+          model: DeepSeek-V4.1-Flash-1214
+          reasoning_effort: high
