@@ -20,13 +20,14 @@ Orchestrate multi-hour dirty work, batch extraction, refactoring, and data/docum
 - Private, offline, zero-API-cost, or multi-hour bulk jobs delegated to local `DeepSeek-V4.1-Flash-1214` (`local-ds` / `local-ds-exec`).
 - Jobs processing dozens or hundreds of files, records, PDFs/EPUBs, logs, or commits where a single long session would drift or trigger CoT length truncation.
 
-## Engine-Calibrated Constraints (`TensorFold-Surgical TP=2`)
+## Engine-Calibrated Constraints (`v0.7` Code-First Turbo · `TensorFold-Surgical TP=2`)
 
-1. **Strict concurrency cap (`c <= 4`)**: TensorFold runs `PARALLEL=4` (`TF_DSV41_SLOTS=4`) across 2 Sparks with `~4.1–7.3 GiB` free UMA headroom per node. Always cap parallel `delegate_task` waves at **`<= 4`** concurrent children.
-2. **Small homogeneous episodes (`3–5` items, `< 28K–32K` ctx)**: Empirical 96-item validation on DeepSeek V4.1 Flash showed `100.0%` compliance up to `~29K` context with `21%` fewer turns/item than 1-item resets. Hold the checklist in the parent orchestrator (or an on-disk manifest) and spawn fresh `delegate_task` children per `3–5`-item homogeneous batch (resetting before `32K`). Ensure `delegation.oneshot_max_children: 64` is set in `config.yaml` for multi-wave cronjobs and `--oneshot` runs.
-3. **Split `local-ds` (`reasoning high`, `max_tokens >= 12288`) vs `local-ds-exec` (`reasoning none`)**:
-   - Use `option: "local-ds"` (`reasoning_effort: high`, `max_tokens >= 12288` / `16384` to avoid `6144` CoT clipping on complex scripts) for Phase 1 initial helper-script authoring (`< 150` lines), **any new input format/schema**, **any edit to shared helper code**, debugging, or Phase 2 blind diff review.
-   - Use `option: "local-ds-exec"` (`reasoning_effort: none`) **only** for Phase 3 repetitive batch execution on already-verified schemas/formats without modifying helper scripts. Disabling reasoning on verified runs cuts output tokens by `~47%` and runs `1.5×–2.0×` faster with `100.0%` tool JSON validity.
+1. **Strict concurrency cap (`c <= 4`)**: TensorFold runs `PARALLEL=4` (`TF_DSV41_SLOTS=4`) across 2 Sparks with `~4.9–7.3 GiB` free UMA headroom per node. Always cap parallel `delegate_task` waves at **`<= 4`** concurrent children.
+2. **Synthesize-Once -> Deterministic CPU Execute -> Escalate-on-Exception (`23.5×` fewer LLM calls)**: Never spawn an LLM child per item just to run a verified helper script in a loop. Synthesize ONE clean reusable script (`< 180` lines) against 1 representative sample per distinct file format, verify via deterministic dry-run + `local-ds` Blind Judge, and run all remaining homogeneous items in a single deterministic shell/Python loop — waking DeepSeek **only** on exception, new schema, or unique code files (`100/100` in `10.8m` vs `38.5m` turn-loop and `17.2m` Qwen4).
+3. **Fast-First (`local-ds-exec`, `reasoning none`) + Exception-Only `local-ds` (`reasoning high`, `max_tokens >= 12288`)**:
+   - On `DeepSeek-V4.1-Flash-1214`, `low`/`medium`/`high` all trigger unbounded CoT (`38–41s` even on small helpers), while `reasoning_effort: none` runs at `60–108 tok/s` with `91.5%` HumanEval+.
+   - Try `option: "local-ds-exec"` (`reasoning_effort: none`) first for clean script synthesis, mechanical edits, and batch runs; escalate to `option: "local-ds"` (`reasoning_effort: high`, `max_tokens >= 12288` / `16384`) when deterministic verification or Blind Judge fails twice, or on hard debugging.
+   - When items genuinely require per-item LLM work, group **`3–5` homogeneous items (`< 28K–32K` ctx)** per child and ensure `delegation.oneshot_max_children: 64` is set in `config.yaml`.
 4. **Spec-First Stateless Blind Diff Judge**: When no existing test suite covers a batch job, spawn **one** fresh `option: "local-ds"` subagent that writes its independent recompute check from the spec **before** reading the worker's code comments.
 
 ## 4-Step Orchestration Procedure

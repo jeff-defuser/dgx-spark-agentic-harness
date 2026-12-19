@@ -2,7 +2,7 @@
 
 > **Branch Guide (`deepseek-v4.1-flash`):** This branch provides calibrated harness templates and live validation receipts for **`DeepSeek-V4.1-Flash-1214` (`TensorFold-Surgical TP=2` on `2× DGX Spark`)**. For `Qwen4-35B-A3B-FP8` (`Surgical V2.31`), see [`qwen4`](https://github.com/jeff-defuser/dgx-spark-agentic-harness/tree/qwen4) / [`main`](https://github.com/jeff-defuser/dgx-spark-agentic-harness/tree/main).
 >
-> **DeepSeek-V4.1-Flash Validation (`v0.6.0`):** [**Full `100`-Item `c=4` Comparison vs `Qwen4 v0.5` (`100/100`, `100.0%` compliance, `0` violations, `0` truncations, `0.0 MiB` swap) →**](docs/receipts/v06_dsv41_full100_vs_qwen4_report.md) · [**`96`-Item `4×4` Pilot →**](docs/receipts/v06_dsv41_tensorfold_r2_efgh_validation_report.md)
+> **DeepSeek-V4.1-Flash Validation (`v0.7` Turbo & `v0.6`):** [**`v0.7` Code-First Turbo `100`-Item Report (`100/100`, `100.0%`, `0` violations, `10.8m` wall, `3.1×` faster/item than Qwen4, `23.5×` fewer LLM calls) →**](docs/receipts/v07_dsv41_turbo_codefirst_report.md) · [**`v0.6` Turn-Loop `100`-Item Report →**](docs/receipts/v06_dsv41_full100_vs_qwen4_report.md) · [**`96`-Item `4×4` Pilot →**](docs/receipts/v06_dsv41_tensorfold_r2_efgh_validation_report.md)
 > - **Calibrations vs Qwen4:** `c <= 4` parallel cap (`TF_DSV41_SLOTS=4`), `high` thinking `max_tokens >= 12288` (`16384` recommended), escalate to `high` + Blind Judge on any new schema/format or helper edit, and group `3–5` homogeneous items per episode (`< 28K–32K` ctx).
 > - **Templates:** [`templates/pi/`](templates/pi/) (`models.dsv41.snippet.json`, `worker-ds-{high,exec,judge}.md`, `local-dsv41-long-jobs`) · [`templates/hermes/`](templates/hermes/) (`config.model_map.dsv41.snippet.yaml`, `local-dsv41-long-jobs`).
 
