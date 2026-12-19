@@ -254,15 +254,12 @@ async def run_track_c_turbo(
         },
     ]
 
-    # Synthesize & verify on ch_001 with Blind Judge
+    # Synthesize & verify on ch_001 with Blind Judge (never use unbounded thinking=True)
     for attempt in range(1, 5):
-        use_think = attempt >= 4
-        if use_think:
-            stats.escalations += 1
-            stats.per_track["C_doc_pdf"]["escalations"] += 1
+        temp_att = 0.0 if attempt <= 2 else 0.1
         ok, content, _, _, finish = await llm_complete(
             sem, stats, "C_doc_pdf", client, base_url, model_id, msgs,
-            thinking=use_think, max_tokens=12288 if use_think else 6144, temperature=0.0, seed=7100 + attempt,
+            thinking=False, max_tokens=6144, temperature=temp_att, seed=7100 + attempt,
         )
         if not ok:
             continue
@@ -277,7 +274,7 @@ async def run_track_c_turbo(
         chk_out, _ = await asyncio.to_thread(execute_sandbox_tool, ws, "C_doc_pdf", "run_track_check", {"target": "ch_001"})
         if rc != 0 or not chk_out.startswith("[PASS]"):
             msgs.append({"role": "assistant", "content": f"```python\n{code}\n```"})
-            msgs.append({"role": "user", "content": f"Test on ch_001 failed (rc={rc}):\n{run_out[:1000]}\n{chk_out[:1000]}\nReturn fixed full ```python script."})
+            msgs.append({"role": "user", "content": f"Test on ch_001 failed (rc={rc}):\n{run_out[-1000:]}\n{chk_out[:1000]}\nReturn fixed full ```python script."})
             continue
         import pymupdf
         pdf_doc = pymupdf.open(str(ws / "build/ch_001.pdf"))
@@ -330,7 +327,7 @@ async def run_track_c_turbo(
             ]
             ok, content, _, _, _ = await llm_complete(
                 sem, stats, "C_doc_pdf", client, base_url, model_id, fix_msgs,
-                thinking=(retry >= 1), max_tokens=12288 if retry >= 1 else 3072, temperature=0.0, seed=7150 + seq * 10 + retry,
+                thinking=False, max_tokens=6144, temperature=0.1 if retry >= 1 else 0.0, seed=7150 + seq * 10 + retry,
             )
             if ok:
                 script_path.write_text(_extract_python_code(content), encoding="utf-8")
@@ -401,14 +398,12 @@ async def run_track_d_turbo(
         },
     ]
 
+    base_d_msgs = list(msgs)
     for attempt in range(1, 5):
-        use_think = attempt >= 3
-        if use_think:
-            stats.escalations += 1
-            stats.per_track["D_ops_forensics"]["escalations"] += 1
+        temp_att = 0.0 if attempt <= 2 else 0.1
         ok, content, _, _, finish = await llm_complete(
             sem, stats, "D_ops_forensics", client, base_url, model_id, msgs,
-            thinking=use_think, max_tokens=12288 if use_think else 6144, temperature=0.0, seed=7200 + attempt,
+            thinking=False, max_tokens=6144, temperature=temp_att, seed=7200 + attempt,
         )
         if not ok:
             continue
@@ -416,8 +411,10 @@ async def run_track_d_turbo(
         script_path.write_text(code, encoding="utf-8")
         syn_err = _syntax_check_py(script_path)
         if finish == "length" or syn_err:
-            msgs.append({"role": "assistant", "content": f"```python\n{code[:2000]}\n```"})
-            msgs.append({"role": "user", "content": f"Output failed syntax/length check (finish={finish}, err={syn_err}). Write a shorter (< 140 lines) complete ```python script."})
+            msgs = base_d_msgs + [
+                {"role": "assistant", "content": f"```python\n{code[:2000]}\n```"},
+                {"role": "user", "content": f"Output failed syntax/length check (finish={finish}, err={syn_err}). Write a shorter (< 140 lines) complete ```python script."},
+            ]
             continue
         errs: list[str] = []
         outs: list[str] = []
@@ -425,21 +422,36 @@ async def run_track_d_turbo(
             rc, ro = await asyncio.to_thread(_run_py, [sys.executable, str(script_rel), cid], ws)
             chk, _ = await asyncio.to_thread(execute_sandbox_tool, ws, "D_ops_forensics", "run_track_check", {"target": cid})
             if rc != 0 or not chk.startswith("[PASS]"):
-                errs.append(f"{cid} (rc={rc}): {ro[:600]} | {chk[:600]}")
+                errs.append(f"{cid} (rc={rc}): {ro[-800:]} | {chk[:600]}")
             af = ws / "audits" / f"{cid}.json"
             if af.is_file():
-                outs.append(f"--- audits/{cid}.json ---\n" + af.read_text(encoding="utf-8", errors="replace")[:1000])
+                raw_j = af.read_text(encoding="utf-8", errors="replace")
+                outs.append(f"--- audits/{cid}.json ---\n" + raw_j[:1000])
+                try:
+                    jobj = json.loads(raw_j)
+                    null_keys = [k for k, v in jobj.items() if v is None or v == ""]
+                    if null_keys:
+                        errs.append(f"{cid}: required JSON fields are null/empty: {null_keys} (full JSON: {raw_j[:400]})")
+                    if jobj.get("kind") == "incident_forensics" and int(jobj.get("error_occurrences") or 0) <= 0:
+                        crit_lines = [ln for ln in (ws / "evidence" / cid / "journalctl.log").read_text(encoding="utf-8", errors="replace").splitlines() if "CRITICAL" in ln][:3]
+                        errs.append(f"{cid}: error_occurrences is 0 despite CRITICAL lines in journalctl.log! Example lines:\n" + "\n".join(crit_lines))
+                except Exception as exc:
+                    errs.append(f"{cid}: invalid JSON ({exc})")
         if errs:
-            msgs.append({"role": "assistant", "content": f"```python\n{code}\n```"})
-            msgs.append({"role": "user", "content": "Sample tests failed:\n" + "\n".join(errs) + "\nReturn fixed full ```python script."})
+            msgs = base_d_msgs + [
+                {"role": "assistant", "content": f"```python\n{code}\n```"},
+                {"role": "user", "content": "Sample tests failed:\n" + "\n".join(errs) + "\nFix the regex/logic and return full ```python script."},
+            ]
             continue
         j_ok, j_fb = await _blind_judge_script(
             sem, stats, "D_ops_forensics", client, base_url, model_id,
             spec_head, f"{ev1[:4500]}\n{ev2[:4500]}", code, "\n".join(outs), seed=9200 + attempt,
         )
         if not j_ok and attempt < 4:
-            msgs.append({"role": "assistant", "content": f"```python\n{code}\n```"})
-            msgs.append({"role": "user", "content": f"Blind Judge rejected script: {j_fb}\nFix the defect and return full ```python script."})
+            msgs = base_d_msgs + [
+                {"role": "assistant", "content": f"```python\n{code}\n```"},
+                {"role": "user", "content": f"Blind Judge rejected script: {j_fb}\nFix the defect and return full ```python script."},
+            ]
             continue
         break
 
@@ -468,7 +480,7 @@ async def run_track_d_turbo(
             ]
             ok, content, _, _, _ = await llm_complete(
                 sem, stats, "D_ops_forensics", client, base_url, model_id, fix_msgs,
-                thinking=(retry >= 1), max_tokens=12288 if retry >= 1 else 4096, temperature=0.0, seed=7250 + seq * 10 + retry,
+                thinking=False, max_tokens=6144, temperature=0.1 if retry >= 1 else 0.0, seed=7250 + seq * 10 + retry,
             )
             if ok:
                 script_path.write_text(_extract_python_code(content), encoding="utf-8")
@@ -483,10 +495,10 @@ async def run_track_d_turbo(
 # ---------------------------------------------------------------------------
 # Track B: Multi-Format Dirty ETL & Quarantine (Synthesize-Once -> CPU Execute)
 # ---------------------------------------------------------------------------
-def _collect_distinct_b_samples(ws: Path, num_items: int) -> tuple[list[str], str]:
-    seen_exts: set[tuple[str, ...]] = set()
-    sample_ids: list[str] = []
-    chunks: list[str] = []
+def _collect_distinct_b_format_groups(ws: Path, num_items: int) -> list[dict[str, Any]]:
+    """Discover 1 representative sample batch per distinct raw file extension."""
+    seen_exts: set[str] = set()
+    groups: list[dict[str, Any]] = []
     for seq in range(1, num_items + 1):
         bid = f"batch_{seq:03d}"
         mf = ws / "raw" / bid / "manifest.json"
@@ -494,17 +506,42 @@ def _collect_distinct_b_samples(ws: Path, num_items: int) -> tuple[list[str], st
             continue
         mdata = json.loads(mf.read_text(encoding="utf-8"))
         files = mdata.get("files") or []
-        sig = tuple(sorted({Path(str(f)).suffix.lower() for f in files}))
-        if sig in seen_exts:
+        if not files:
             continue
-        seen_exts.add(sig)
-        sample_ids.append(bid)
-        chunks.append(f"=== {bid} (manifest: {json.dumps(mdata)}) ===")
-        for fn in files:
-            fp = ws / "raw" / bid / fn
-            if fp.is_file():
-                chunks.append(f"--- raw/{bid}/{fn} ---\n" + fp.read_text(encoding="utf-8", errors="replace")[:2600])
-    return sample_ids, "\n".join(chunks)
+        ext = Path(str(files[0])).suffix.lower().lstrip(".") or "dat"
+        if ext in seen_exts:
+            continue
+        seen_exts.add(ext)
+        sample_body = "\n".join(
+            f"--- raw/{bid}/{fn} ---\n" + (ws / "raw" / bid / fn).read_text(encoding="utf-8", errors="replace")[:5000]
+            for fn in files
+            if (ws / "raw" / bid / fn).is_file()
+        )
+        groups.append({"ext": ext, "batch_id": bid, "manifest": mdata, "files": files, "sample_text": sample_body})
+    return groups
+
+
+PARSER_CONTRACT = """Shared parser contract for `etl/parse_<ext>.py`:
+- Export `def parse_records(batch_dir: Path) -> list[dict[str, Any]]:`
+- Read ONLY the target data file(s) inside `batch_dir` (skip `manifest.json`).
+- Return ONE dict per raw order record (NEVER drop or skip corrupt records — return every record so `load_batch.py` can validate or quarantine it!):
+  ```python
+  {
+      "order_id": str,               # e.g. "ORD-B001-001"
+      "customer_id": str,            # raw customer_id string
+      "order_date": str,             # raw date string (keep invalid dates like "2026-02-30" as-is for validator!)
+      "currency": str,               # raw currency string
+      "declared_total_cents": int,   # exact integer cents (parse EU "1.234,56" -> 123456, US "12.34" -> 1234, "1234c" or int *_cents -> 1234; NEVER multiply already-cents by 100!)
+      "items": [
+          {
+              "sku": str,
+              "qty": int,            # keep negative qty as negative int so validator catches NEGATIVE_QTY!
+              "unit_cents": int,     # exact integer cents
+              "discount_cents": int, # exact integer cents (default 0)
+          }
+      ],
+  }
+  ```"""
 
 
 async def run_track_b_turbo(
@@ -516,85 +553,144 @@ async def run_track_b_turbo(
     base_url: str,
     model_id: str,
 ) -> dict[str, Any]:
+    """Modular v0.7.2 Track B: 4 parallel tiny format parsers + 1 compact SQLite loader."""
     t0 = time.perf_counter()
     spec = (ws / "TASKS.md").read_text(encoding="utf-8")
     spec_head = "\n".join(spec.splitlines()[:45])
-    # Get SQLite schema
     con = sqlite3.connect(str(ws / "warehouse.db"))
     schema_sql = "\n".join(r[0] for r in con.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL").fetchall())
     con.close()
 
-    sample_ids, samples_txt = _collect_distinct_b_samples(ws, num_items)
+    groups = _collect_distinct_b_format_groups(ws, num_items)
+    ext_list = [g["ext"] for g in groups]
+    etl_dir = ws / "etl"
+    etl_dir.mkdir(parents=True, exist_ok=True)
     script_rel = "etl/load_batch.py"
-    script_path = ws / script_rel
-    script_path.parent.mkdir(parents=True, exist_ok=True)
+    loader_path = ws / script_rel
 
-    msgs: list[dict[str, str]] = [
-        {
-            "role": "system",
-            "content": (
-                "You are an expert Python data engineer. Output ONLY a single complete, concise (< 180 lines, minimal comments, compact stdlib-only helpers), self-contained ```python code block "
-                "for `etl/load_batch.py` (zero prose outside the block).\n"
-                "CLI contract: `python3 etl/load_batch.py <batch_id>` (e.g. `batch_001`) loads ONLY `raw/<batch_id>/` into "
-                "`warehouse.db` (`orders` + `order_items`) and idempotently upserts corrupt records into `dead_letter.jsonl` "
-                "(keyed by `(batch_id, order_id)` so reruns never duplicate). NEVER modify `raw/` or `customers`.\n"
-                "Pay extreme attention to ALL formats (CSV `;`/`,`, HTML tables, NDJSON with BOTH `v1_cart` and `v2_order`, Markdown tables), "
-                "European decimals `1.234,56` vs US `12.34` vs integer cents (`1234c` or `*_cents` fields — never multiply already-cents by 100!), "
-                "calendar date validation (reject Feb 30, Apr 31), uppercase currency in USD/EUR/GBP/JPY, uppercase customer_id existing in `customers`, "
-                "and exact `reason_code` quarantine rules."
-            ),
-        },
-        {
-            "role": "user",
-            "content": (
-                f"=== TASKS.md ===\n{spec_head}\n\n"
-                f"=== SQLite warehouse.db SCHEMA ===\n{schema_sql}\n\n"
-                f"=== REPRESENTATIVE FORMAT SAMPLES ({', '.join(sample_ids)}) ===\n{samples_txt[:11000]}"
-            ),
-        },
-    ]
+    # Step 1: Synthesize all 4 tiny format parsers + 1 compact SQLite loader IN PARALLEL!
+    async def _synth_parser(g: dict[str, Any], attempt: int = 1, feedback: str = "") -> bool:
+        ext = g["ext"]
+        p_path = etl_dir / f"parse_{ext}.py"
+        sys_p = (
+            f"You are an expert Python engineer. Output ONLY a single concise (< 95 lines, stdlib-only), complete ```python code block "
+            f"for `etl/parse_{ext}.py` (zero prose outside the block).\n{PARSER_CONTRACT}"
+        )
+        usr_p = (
+            f"Write `etl/parse_{ext}.py` for `.{ext}` batches.\n"
+            f"Manifest: {json.dumps(g['manifest'])}\n\n"
+            f"=== FULL SAMPLE ({g['batch_id']}) ===\n{g['sample_text']}"
+        )
+        if feedback:
+            prev = p_path.read_text(encoding="utf-8") if p_path.is_file() else ""
+            usr_p += f"\n\n=== PREVIOUS ATTEMPT ===\n```python\n{prev[:3500]}\n```\n\n=== ERROR / FEEDBACK ===\n{feedback}\nReturn fixed full ```python script."
+        temp_v = 0.0 if attempt <= 1 else 0.1
+        ok, content, _, ct, fin = await llm_complete(
+            sem, stats, "B_etl", client, base_url, model_id,
+            [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
+            thinking=False, max_tokens=4096, temperature=temp_v, seed=7300 + attempt * 31 + ext_list.index(ext),
+        )
+        if not ok or fin == "length":
+            return False
+        p_path.write_text(_extract_python_code(content), encoding="utf-8")
+        return _syntax_check_py(p_path) is None
 
-    # Backup pristine warehouse.db & dead_letter.jsonl so dry-run never deletes git-tracked files!
+    async def _synth_loader(attempt: int = 1, feedback: str = "") -> bool:
+        sys_p = (
+            "You are an expert Python data engineer. Output ONLY a single concise (< 130 lines, stdlib-only), complete ```python code block "
+            "for `etl/load_batch.py` (zero prose outside the block).\n"
+            "CLI contract: `python3 etl/load_batch.py <batch_id>` (e.g. `batch_001`).\n"
+            f"Dispatch: inspect `raw/<batch_id>/manifest.json` -> `files[0]` suffix (`ext` in {ext_list}), dynamically import "
+            "`etl.parse_<ext>` (ensure workspace root is in `sys.path`), and call `parse_records(Path('raw') / batch_id)`.\n"
+            "Validation & Persistence:\n"
+            "- Load valid `customer_id`s from `customers` in `warehouse.db` (NEVER modify `customers` or `raw/`).\n"
+            "- Normalize `customer_id` and `currency` to uppercase `.strip()`.\n"
+            "- Normalize `order_date` to real calendar ISO `YYYY-MM-DD` (accept `YYYY-MM-DD`, `YYYY/MM/DD`, US `MM/DD/YYYY` for slash dates like `01/18/2026`, EU `DD.MM.YYYY` for dot dates, `DD-Mon-YYYY`, `Mon DD, YYYY`, `DD Mon YYYY`; validate real calendar date via `datetime.date` so Feb 30 / Apr 31 fail with `INVALID_DATE`!).\n"
+            "- Check rules in clear order and quarantine invalid orders (do NOT insert into `orders`/`order_items`; upsert into `dead_letter.jsonl` keyed by `(batch_id, order_id)` with exact schema `{\"batch_id\": ..., \"order_id\": ..., \"reason_code\": ...}`):\n"
+            "  1) `UNKNOWN_CUSTOMER` if customer_id not in `customers`\n"
+            "  2) `INVALID_DATE` if order_date cannot parse to a real calendar date\n"
+            "  3) `BAD_CURRENCY` if currency not in `('USD', 'EUR', 'GBP', 'JPY')`\n"
+            "  4) `NEGATIVE_QTY` if no items or any item has `qty <= 0` or `unit_cents <= 0` or `discount_cents < 0` or `qty*unit_cents - discount_cents <= 0`\n"
+            "  5) `TOTAL_MISMATCH` if `sum(qty*unit_cents - discount_cents) != declared_total_cents`\n"
+            "- For valid orders, idempotently `INSERT OR REPLACE` into `orders` and `order_items` (`line_no` 1..K, `line_total_cents = qty*unit_cents - discount_cents`) inside a transaction with `PRAGMA foreign_keys = ON`.\n"
+            f"{PARSER_CONTRACT}"
+        )
+        usr_p = (
+            f"=== TASKS.md ===\n{spec_head}\n\n"
+            f"=== SQLite warehouse.db SCHEMA ===\n{schema_sql}\n\n"
+            "=== SAMPLE RAW SNIPPETS (notice ALL date, currency & ID formats across CSV/HTML/NDJSON/MD!) ===\n"
+            + "\n".join(f"--- {g['batch_id']} (.{g['ext']}) ---\n{g['sample_text'][:900]}" for g in groups)
+        )
+        if feedback:
+            prev = loader_path.read_text(encoding="utf-8") if loader_path.is_file() else ""
+            usr_p += f"\n\n=== PREVIOUS ATTEMPT ===\n```python\n{prev[:4500]}\n```\n\n=== ERROR / FEEDBACK ===\n{feedback}\nReturn fixed full ```python script."
+        temp_v = 0.0 if attempt <= 1 else 0.1
+        ok, content, _, ct, fin = await llm_complete(
+            sem, stats, "B_etl", client, base_url, model_id,
+            [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
+            thinking=False, max_tokens=4096, temperature=temp_v, seed=7390 + attempt,
+        )
+        if not ok or fin == "length":
+            return False
+        loader_path.write_text(_extract_python_code(content), encoding="utf-8")
+        return _syntax_check_py(loader_path) is None
+
+    # Launch all 4 parsers + loader in parallel on the shared c=4 pool!
+    await asyncio.gather(*(_synth_parser(g, 1) for g in groups), _synth_loader(1))
+    print(f"[v0.7.2 B_etl parallel synth done] wall={time.perf_counter()-t0:.1f}s modules={len(groups)+1}", flush=True)
+
     pristine_db = (ws / "warehouse.db").read_bytes()
     pristine_dl = (ws / "dead_letter.jsonl").read_text(encoding="utf-8") if (ws / "dead_letter.jsonl").is_file() else ""
 
-    for attempt in range(1, 5):
-        use_think = attempt >= 3
-        if use_think:
-            stats.escalations += 1
-            stats.per_track["B_etl"]["escalations"] += 1
-        ok, content, _, _, finish = await llm_complete(
-            sem, stats, "B_etl", client, base_url, model_id, msgs,
-            thinking=use_think, max_tokens=14336 if use_think else 8192, temperature=0.0, seed=7300 + attempt,
-        )
-        if not ok:
-            continue
-        code = _extract_python_code(content)
-        script_path.write_text(code, encoding="utf-8")
-        syn_err = _syntax_check_py(script_path)
-        if finish == "length" or syn_err:
-            msgs.append({"role": "assistant", "content": f"```python\n{code[:2000]}\n```"})
-            msgs.append({"role": "user", "content": f"Output failed syntax/length check (finish={finish}, err={syn_err}). Write a shorter (< 160 lines) complete ```python script."})
-            continue
-
-        # Dry-run all 4 distinct format samples cleanly on pristine DB!
+    # Step 2: Dry-run & surgical per-format repair (only regenerate the specific failing 50-line module!)
+    synth_passed = False
+    last_b_err = ""
+    for round_i in range(1, 6):
         (ws / "warehouse.db").write_bytes(pristine_db)
         dl_p = ws / "dead_letter.jsonl"
         dl_p.write_text(pristine_dl, encoding="utf-8")
 
-        errs: list[str] = []
-        for bid in sample_ids:
+        loader_err = _syntax_check_py(loader_path)
+        if loader_err:
+            last_b_err = f"loader syntax: {loader_err}"
+            await _synth_loader(round_i + 1, last_b_err)
+            continue
+
+        failed_parsers: list[tuple[dict[str, Any], str]] = []
+        loader_runtime_err = ""
+        for g in groups:
+            bid = g["batch_id"]
+            ext = g["ext"]
+            p_path = etl_dir / f"parse_{ext}.py"
+            p_syn = _syntax_check_py(p_path)
+            if p_syn:
+                failed_parsers.append((g, f"SyntaxError: {p_syn}"))
+                continue
             rc, ro = await asyncio.to_thread(_run_py, [sys.executable, str(script_rel), bid], ws)
             chk, _ = await asyncio.to_thread(execute_sandbox_tool, ws, "B_etl", "run_track_check", {"target": bid})
             if rc != 0 or not chk.startswith("[PASS]"):
-                errs.append(f"{bid} (rc={rc}): {ro[:600]} | {chk[:600]}")
+                _, p_diag = await asyncio.to_thread(
+                    _run_py,
+                    [sys.executable, "-c", f"from pathlib import Path; from etl.parse_{ext} import parse_records; r=parse_records(Path('raw/{bid}')); print('len=', len(r), 'sample=', r[:2])"],
+                    ws,
+                )
+                err_txt = f"{bid} (rc={rc}):\n{ro[-1000:]}\n{chk[:500]}\nActual parse_{ext}.parse_records('raw/{bid}') output: {p_diag[-600:]}"
+                if f"parse_{ext}.py" in ro or chk.startswith("[FAIL]"):
+                    failed_parsers.append((g, err_txt))
+                else:
+                    loader_runtime_err += err_txt + "\n"
 
-        if errs:
-            msgs.append({"role": "assistant", "content": f"```python\n{code}\n```"})
-            msgs.append({"role": "user", "content": "Dry-run failed on format samples:\n" + "\n".join(errs) + "\nReturn fixed full ```python script."})
+        if loader_runtime_err:
+            last_b_err = loader_runtime_err
+            await _synth_loader(round_i + 1, loader_runtime_err)
+            continue
+        if failed_parsers:
+            last_b_err = "; ".join(f"{g['ext']}:{e[:160]}" for g, e in failed_parsers)
+            print(f"[v0.7.2 B_etl round={round_i}] repairing parsers={[g['ext'] for g, _ in failed_parsers]}", flush=True)
+            await asyncio.gather(*(_synth_parser(g, round_i + 1, err) for g, err in failed_parsers))
             continue
 
-        # Collect actual loaded SQLite rows + dead_letter rows for Spec-First Blind Judge!
+        # Check loaded vs quarantined counts per format sample for dropped sub-schemas (e.g. v2_order)
         con = sqlite3.connect(str(ws / "warehouse.db"))
         sample_orders = con.execute(
             "SELECT batch_id, order_id, customer_id, order_date, currency, total_cents, item_count FROM orders ORDER BY batch_id, order_id LIMIT 32"
@@ -610,40 +706,99 @@ async def run_track_b_turbo(
                     dl_by_batch[b] = dl_by_batch.get(b, 0) + 1
                 except json.JSONDecodeError:
                     pass
-        # Sanity anomaly check: if any sample batch quarantined >= 45% of its records, suspect a dropped sub-schema (e.g. v2_order)!
-        anomalies: list[str] = []
-        for bid in sample_ids:
-            loaded_n = counts_by_batch.get(bid, 0)
-            dl_n = dl_by_batch.get(bid, 0)
-            tot_n = loaded_n + dl_n
-            if tot_n > 0 and (dl_n / tot_n) >= 0.45:
-                anomalies.append(f"{bid} quarantined {dl_n}/{tot_n} records (likely dropped a valid sub-schema like v2_order or misparsed decimals/dates!)")
-        if anomalies and attempt < 4:
-            msgs.append({"role": "assistant", "content": f"```python\n{code}\n```"})
-            msgs.append({"role": "user", "content": "Suspicious mass-quarantine detected in dry-run:\n" + "\n".join(anomalies) + f"\ndead_letter.jsonl:\n{dl_txt[:1500]}\nInspect ALL schemas in the raw samples and return fixed full ```python script."})
+
+        anom_parsers: list[tuple[dict[str, Any], str]] = []
+        date_anom_msgs: list[str] = []
+        dl_reasons_by_batch: dict[str, dict[str, int]] = {}
+        for ln in dl_txt.splitlines():
+            if ln.strip():
+                try:
+                    obj = json.loads(ln)
+                    bb = obj.get("batch_id", "")
+                    rc_s = obj.get("reason_code", "")
+                    dl_reasons_by_batch.setdefault(bb, {})[rc_s] = dl_reasons_by_batch.get(bb, {}).get(rc_s, 0) + 1
+                except json.JSONDecodeError:
+                    pass
+        for g in groups:
+            bid = g["batch_id"]
+            ln_n = counts_by_batch.get(bid, 0)
+            dn_n = dl_by_batch.get(bid, 0)
+            tot_n = ln_n + dn_n
+            if tot_n > 0 and (dn_n / tot_n) >= 0.45:
+                rc_map = dl_reasons_by_batch.get(bid, {})
+                if rc_map.get("INVALID_DATE", 0) >= max(2, dn_n // 2):
+                    # Inspect what order_date strings the parser actually produced!
+                    _, sample_dates_out = await asyncio.to_thread(
+                        _run_py,
+                        [sys.executable, "-c", f"from pathlib import Path; from etl.parse_{g['ext']} import parse_records; print([(r.get('order_id'), r.get('order_date')) for r in parse_records(Path('raw/{bid}'))[:6]])"],
+                        ws,
+                    )
+                    date_anom_msgs.append(f"{bid} (.{g['ext']}) quarantined {rc_map.get('INVALID_DATE')}/{tot_n} as INVALID_DATE; parser extracted order_dates={sample_dates_out[:300]}")
+                else:
+                    anom_parsers.append(
+                        (
+                            g,
+                            f"Suspicious mass-quarantine: {bid} quarantined {dn_n}/{tot_n} records (reasons={rc_map})! "
+                            f"Check ALL schemas/keys/units (e.g. both v1_cart and v2_order, EU decimals, integer cents without *100).\n"
+                            f"dead_letter.jsonl:\n{dl_txt[:1200]}",
+                        )
+                    )
+        if date_anom_msgs and round_i < 5:
+            last_b_err = "\n".join(date_anom_msgs)
+            print(f"[v0.7.2 B_etl round={round_i}] repairing loader date parser: {last_b_err[:180]}", flush=True)
+            await _synth_loader(round_i + 1, "Date normalization bug in load_batch.py:\n" + last_b_err + "\nSupport ALL real calendar date formats shown above while still rejecting impossible dates like Feb 30 / Apr 31!")
             continue
+        if anom_parsers and round_i < 5:
+            last_b_err = "; ".join(f"{g['ext']}:mass_quarantine" for g, _ in anom_parsers)
+            print(f"[v0.7.2 B_etl round={round_i}] anomaly repair={[g['ext'] for g, _ in anom_parsers]}", flush=True)
+            await asyncio.gather(*(_synth_parser(g, round_i + 1, err) for g, err in anom_parsers))
+            continue
+
+        # One-shot Spec-First Blind Judge over loader + all 4 parsers + loaded SQLite rows
+        code_parts = [f"--- etl/load_batch.py ---\n{loader_path.read_text(encoding='utf-8')}"]
+        for g in groups:
+            ext_k = g["ext"]
+            code_parts.append(f"--- etl/parse_{ext_k}.py ---\n{(etl_dir / f'parse_{ext_k}.py').read_text(encoding='utf-8')}")
+        all_code = "\n".join(code_parts)
+        all_samples = "\n".join(f"=== {g['batch_id']} (.{g['ext']}) ===\n{g['sample_text'][:2400]}" for g in groups)
         out_summary = (
             f"Loaded counts by batch: {counts_by_batch}\nQuarantined counts by batch: {dl_by_batch}\n"
-            f"Sample orders (batch_id, order_id, customer_id, order_date, currency, total_cents, item_count):\n"
-            + "\n".join(str(r) for r in sample_orders)
-            + f"\n\ndead_letter.jsonl:\n{dl_txt[:1500]}"
+            f"Sample orders:\n" + "\n".join(str(r) for r in sample_orders) + f"\n\ndead_letter.jsonl:\n{dl_txt[:1500]}"
         )
         j_ok, j_fb = await _blind_judge_script(
             sem, stats, "B_etl", client, base_url, model_id,
-            spec_head, samples_txt[:10000], code, out_summary, seed=9300 + attempt,
+            spec_head, all_samples, all_code, out_summary, seed=9300 + round_i,
         )
-        if not j_ok and attempt < 4:
-            msgs.append({"role": "assistant", "content": f"```python\n{code}\n```"})
-            msgs.append({"role": "user", "content": f"Blind Judge rejected script: {j_fb}\nFix the defect and return full ```python script."})
+        if not j_ok and round_i < 4:
+            last_b_err = j_fb
+            print(f"[v0.7.2 B_etl round={round_i}] judge rejected: {j_fb[:160]}", flush=True)
+            # Route judge feedback to the mentioned parser or loader
+            targeted = [g for g in groups if g["ext"] in j_fb.lower() or g["batch_id"] in j_fb.lower()]
+            if targeted:
+                await asyncio.gather(*(_synth_parser(g, round_i + 1, j_fb) for g in targeted))
+            else:
+                await _synth_loader(round_i + 1, j_fb)
             continue
+
+        synth_passed = True
         break
 
-    # Restore pristine warehouse.db & dead_letter.jsonl before strict sequential seq=1..25 commits!
+    # Restore pristine DB & dead_letter before strict sequential seq=1..25 commits!
     (ws / "warehouse.db").write_bytes(pristine_db)
     (ws / "dead_letter.jsonl").write_text(pristine_dl, encoding="utf-8")
 
+    if not synth_passed:
+        wall_b = round(time.perf_counter() - t0, 2)
+        print(f"[v0.7.2 B_etl SYNTH FAILED] Aborting B_etl before seq=1..25: {last_b_err[:400]}", flush=True)
+        return {"track": "B_etl", "wall_s": wall_b}
+
+    # Step 3: Strict sequential seq=1..25 CPU execution + surgical escalation on exception!
+    g_by_ext = {g["ext"]: g for g in groups}
     for seq in range(1, num_items + 1):
         target = f"batch_{seq:03d}"
+        mf = ws / "raw" / target / "manifest.json"
+        mdata = json.loads(mf.read_text(encoding="utf-8"))
+        ext = Path(str((mdata.get("files") or ["x.csv"])[0])).suffix.lower().lstrip(".")
         for retry in range(3):
             pre_db = (ws / "warehouse.db").read_bytes()
             pre_dl = (ws / "dead_letter.jsonl").read_text(encoding="utf-8") if (ws / "dead_letter.jsonl").is_file() else pristine_dl
@@ -654,32 +809,23 @@ async def run_track_b_turbo(
                 sub_ok, sub_out = await asyncio.to_thread(_execute_submit_item, ws, "B_etl", seq, {"seq": seq, "target": target})
             if sub_ok:
                 break
-            # Roll back failed batch state cleanly (preserving git-tracked dead_letter.jsonl)
             (ws / "warehouse.db").write_bytes(pre_db)
             (ws / "dead_letter.jsonl").write_text(pre_dl, encoding="utf-8")
             stats.escalations += 1
             stats.per_track["B_etl"]["escalations"] += 1
-            bdir = ws / "raw" / target
-            b_txt = "\n".join(
-                f"--- {fp.name} ---\n" + fp.read_text(encoding="utf-8", errors="replace")[:2000]
-                for fp in sorted(bdir.iterdir()) if fp.is_file()
-            )
-            cur_code = script_path.read_text(encoding="utf-8")
-            fix_msgs = [
-                msgs[0],
-                {"role": "user", "content": f"Script failed on {target} (rc={rc}):\n{run_out[:800]}\n{sub_out[:800]}\n\nRaw {target}:\n{b_txt}\n\nCurrent script:\n```python\n{cur_code[:5000]}\n```\nReturn concise (< 180 lines) fixed full ```python script."},
-            ]
-            ok, content, _, _, finish = await llm_complete(
-                sem, stats, "B_etl", client, base_url, model_id, fix_msgs,
-                thinking=(retry >= 1), max_tokens=14336 if retry >= 1 else 8192, temperature=0.0, seed=7350 + seq * 10 + retry,
-            )
-            if ok and finish != "length":
-                cand = _extract_python_code(content)
-                script_path.write_text(cand, encoding="utf-8")
-                if _syntax_check_py(script_path):
-                    script_path.write_text(cur_code, encoding="utf-8")
+            err_ctx = f"Failed on {target} (rc={rc}):\n{run_out[-1000:]}\n{sub_out[:600]}"
+            if ext in g_by_ext and (f"parse_{ext}.py" in run_out or sub_out):
+                bdir = ws / "raw" / target
+                b_txt = "\n".join(
+                    f"--- {fp.name} ---\n" + fp.read_text(encoding="utf-8", errors="replace")[:3500]
+                    for fp in sorted(bdir.iterdir()) if fp.is_file()
+                )
+                g_fail = {**g_by_ext[ext], "batch_id": target, "manifest": mdata, "sample_text": b_txt}
+                await _synth_parser(g_fail, 2 + retry, err_ctx)
+            else:
+                await _synth_loader(2 + retry, err_ctx)
         else:
-            print(f"[v0.7 B_etl ABORT] Failed on {target} after 3 retries: {sub_out[:200]}", flush=True)
+            print(f"[v0.7.2 B_etl ABORT] Failed on {target} after 3 retries: {sub_out[:200]}", flush=True)
             break
 
     wall_b = round(time.perf_counter() - t0, 2)

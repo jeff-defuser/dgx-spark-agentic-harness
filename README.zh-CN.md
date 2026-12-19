@@ -2,7 +2,7 @@
 
 > **分支说明（`deepseek-v4.1-flash`）：** 本分支提供面向双机 `2× DGX Spark` **`DeepSeek-V4.1-Flash-1214`（`TensorFold-Surgical TP=2`）** 的标定模板与实测战报。`Qwen4-35B-A3B-FP8`（`Surgical V2.31`）版本请见 [`qwen4`](https://github.com/jeff-defuser/dgx-spark-agentic-harness/tree/qwen4) / [`main`](https://github.com/jeff-defuser/dgx-spark-agentic-harness/tree/main) 分支。
 >
-> **DeepSeek-V4.1-Flash 实测战报（`v0.7` Turbo 与 `v0.6`）：** [**`v0.7` Code-First Turbo `100` 题战报（`100/100`、`100.0%` 零违规、`10.8 分钟`、单题比 Qwen4 快 `3.1×`、调用次数降 `23.5×`）→**](docs/receipts/v07_dsv41_turbo_codefirst_report.md) · [**`v0.6` 逐轮循环 `100` 题战报 →**](docs/receipts/v06_dsv41_full100_vs_qwen4_report.md) · [**`96` 题 `4×4` 前导实验 →**](docs/receipts/v06_dsv41_tensorfold_r2_efgh_validation_report.md)
+> **DeepSeek-V4.1-Flash 实测战报（`v0.7.2` 模块化 Turbo 与 `v0.6`）：** [**`v0.7.2` 模块化 Code-First Turbo `100` 题战报（`100/100`、`100.0%` 零违规、`0` 思考调用、**`3.39 分钟`**、比 `v0.6` 快 **`11.4×`**、比 Qwen4 快 **`5.1×`**）→**](docs/receipts/v07_dsv41_turbo_codefirst_report.md) · [**`v0.6` 逐轮循环 `100` 题战报 →**](docs/receipts/v06_dsv41_full100_vs_qwen4_report.md) · [**`96` 题 `4×4` 前导实验 →**](docs/receipts/v06_dsv41_tensorfold_r2_efgh_validation_report.md)
 > - **相对 Qwen4 的 3 项标定**：并行上限 `c <= 4`（匹配 `TF_DSV41_SLOTS=4`）；`high` 思考档 `max_tokens >= 12288`（推荐 `16384`）；凡遇新格式或修改公共脚本必须升级 `high` + 盲审；批量执行按 `3–5` 项同构小批次（`< 28K–32K` 上下文）重置。
 > - **开箱即用模板**：[`templates/pi/`](templates/pi/)（`models.dsv41.snippet.json`、`worker-ds-{high,exec,judge}.md`、`local-dsv41-long-jobs`）· [`templates/hermes/`](templates/hermes/)（`config.model_map.dsv41.snippet.yaml`、`local-dsv41-long-jobs`）。
 
