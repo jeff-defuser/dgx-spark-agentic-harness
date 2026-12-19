@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import datetime as dt
+import heapq
 import json
 import os
 import re
@@ -35,8 +36,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 
 # Prevent pytest/python subprocesses from creating `tests/__pycache__/` inside read-only `tests/`!
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -54,6 +56,41 @@ CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL)
 BUG_META_RE = re.compile(r"^#\s*BUG_META:\s*(\{.*\})\s*$", re.MULTILINE)
 
 
+class PrioritySemaphore:
+    """Bounded concurrency semaphore with strict priority scheduling (lower priority value runs first)."""
+
+    def __init__(self, value: int) -> None:
+        self._avail = value
+        self._counter = 0
+        self._waiters: list[tuple[int, int, asyncio.Future[None]]] = []
+
+    @asynccontextmanager
+    async def acquire(self, priority: int = 1) -> AsyncIterator[None]:
+        if self._avail > 0 and not self._waiters:
+            self._avail -= 1
+        else:
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[None] = loop.create_future()
+            self._counter += 1
+            heapq.heappush(self._waiters, (priority, self._counter, fut))
+            try:
+                await fut
+            except BaseException:
+                if not fut.done():
+                    fut.cancel()
+                raise
+        try:
+            yield
+        finally:
+            while self._waiters:
+                _, _, next_fut = heapq.heappop(self._waiters)
+                if not next_fut.done():
+                    next_fut.set_result(None)
+                    break
+            else:
+                self._avail += 1
+
+
 class SlotPoolStats:
     def __init__(self) -> None:
         self.llm_calls = 0
@@ -62,19 +99,23 @@ class SlotPoolStats:
         self.judge_calls = 0
         self.judge_rejections = 0
         self.prompt_tokens = 0
+        self.cached_tokens = 0
         self.completion_tokens = 0
+        self.reasoning_tokens = 0
         self.peak_prompt_tokens = 0
         self.http_errors = 0
         self.truncations = 0
         self.escalations = 0
+        self.t0 = time.perf_counter()
+        self.call_trace: list[dict[str, Any]] = []
         self.per_track: dict[str, dict[str, int]] = {
-            t: {"llm_calls": 0, "fast_calls": 0, "think_calls": 0, "out_tokens": 0, "judge_calls": 0, "judge_rejects": 0, "escalations": 0, "peak_ctx": 0}
+            t: {"llm_calls": 0, "fast_calls": 0, "think_calls": 0, "out_tokens": 0, "reasoning_tokens": 0, "judge_calls": 0, "judge_rejects": 0, "escalations": 0, "peak_ctx": 0}
             for t in TRACK_ORDER
         }
 
 
 async def llm_complete(
-    sem: asyncio.Semaphore,
+    sem: PrioritySemaphore,
     stats: SlotPoolStats,
     track: str,
     client: httpx.AsyncClient,
@@ -83,12 +124,14 @@ async def llm_complete(
     messages: list[dict[str, str]],
     *,
     thinking: bool = False,
+    thinking_budget: int | None = None,
     max_tokens: int = 4096,
     temperature: float = 0.0,
     seed: int = 42,
     is_judge: bool = False,
+    priority: int = 1,
 ) -> tuple[bool, str, int, int, str]:
-    """Single non-streaming or streaming completion governed by the global c=4 slot semaphore."""
+    """Single completion governed by the global c=4 PrioritySemaphore with optional TensorFold thinking_budget."""
     url = f"{base_url.rstrip('/')}/chat/completions"
     payload: dict[str, Any] = {
         "model": model_id,
@@ -98,9 +141,14 @@ async def llm_complete(
         "seed": seed,
         "chat_template_kwargs": {"enable_thinking": thinking},
     }
-    async with sem:
+    if thinking and thinking_budget is not None and thinking_budget > 0:
+        payload["thinking_budget"] = int(thinking_budget)
+    t_queued = time.perf_counter() - stats.t0
+    async with sem.acquire(priority=priority):
+        t_start = time.perf_counter()
         try:
             resp = await client.post(url, json=payload, timeout=300.0)
+            dt_s = time.perf_counter() - t_start
             if resp.status_code != 200:
                 stats.http_errors += 1
                 return False, f"HTTP {resp.status_code}: {resp.text[:240]}", 0, 0, "error"
@@ -111,12 +159,29 @@ async def llm_complete(
             finish = str(choice.get("finish_reason") or "")
             usage = data.get("usage") or {}
             pt = int(usage.get("prompt_tokens") or 0)
+            cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
             ct = int(usage.get("completion_tokens") or 0)
+            rt = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
 
             stats.llm_calls += 1
             stats.prompt_tokens += pt
+            stats.cached_tokens += cached
             stats.completion_tokens += ct
+            stats.reasoning_tokens += rt
             stats.peak_prompt_tokens = max(stats.peak_prompt_tokens, pt)
+            stats.call_trace.append({
+                "track": track,
+                "kind": "judge" if is_judge else ("think" if thinking else "fast"),
+                "prio": priority,
+                "t_queued": round(t_queued, 2),
+                "t_start": round(t_start - stats.t0, 2),
+                "dt_s": round(dt_s, 2),
+                "pt": pt,
+                "cached": cached,
+                "ct": ct,
+                "rt": rt,
+                "tps": round(ct / dt_s, 1) if dt_s > 0 else 0.0,
+            })
             if finish == "length":
                 stats.truncations += 1
             if is_judge:
@@ -131,6 +196,7 @@ async def llm_complete(
                     stats.fast_calls += 1
                     stats.per_track[track]["fast_calls"] += 1
             stats.per_track[track]["out_tokens"] += ct
+            stats.per_track[track]["reasoning_tokens"] += rt
             stats.per_track[track]["peak_ctx"] = max(stats.per_track[track]["peak_ctx"], pt)
             return True, content, pt, ct, finish
         except Exception as exc:
@@ -165,7 +231,7 @@ def _run_py(cmd: list[str], cwd: Path, timeout: float = 60.0) -> tuple[int, str]
 
 
 async def _blind_judge_script(
-    sem: asyncio.Semaphore,
+    sem: PrioritySemaphore,
     stats: SlotPoolStats,
     track: str,
     client: httpx.AsyncClient,
@@ -177,18 +243,19 @@ async def _blind_judge_script(
     sample_outputs: str,
     seed: int,
 ) -> tuple[bool, str]:
-    """Fast Spec-First Blind Judge (`thinking=False`, 512 tokens) verifying synthesized script vs raw samples."""
+    """Fast Spec-First Blind Judge (`thinking=False`, 128 tokens, priority=0) verifying synthesized script vs raw samples."""
     msgs = [
         {
             "role": "system",
             "content": (
                 "You are a strict Spec-First Blind Code Judge. Inspect the specification, raw input samples, "
-                "and actual outputs produced by the script FIRST, then check the script for genuine functional bugs ONLY:\n"
+                "and actual outputs produced by the script FIRST, then check the complete script(s) for genuine functional bugs ONLY:\n"
                 "- Track B: wrong unit/cents scaling (e.g. multiplying cents by 100), misparsing EU decimals `1.234,56`, "
                 "bad calendar date checks, missing `v1_cart` or `v2_order` NDJSON schemas, wrong reason_code, or false quarantines.\n"
                 "- Track C: missing secret counts inside `<script>`, raw secret leakage in PDF/audit/logs, not stripping noise, OR clipped/truncated lines at PDF page right margins (cut-off words/titles/tags because text wasn't wrapped).\n"
                 "- Track D: null/empty required fields (`culprit_unit`, `error_code`, etc.), zero `error_occurrences` when logs contain errors, wrong counts/bytes, secret leaks from `service.env`/`.mirror_auth`, or mutating `evidence/`.\n"
-                "Reply on the FIRST line with `APPROVE` or `REJECT: <exact single defect to fix>`."
+                "REJECT ONLY for a concrete, verified functional defect (note: if the script already reads existing JSONL records before rewriting or appends idempotently, that is NOT an overwrite bug).\n"
+                "Reply with ONLY a single line: literally `APPROVE` (zero extra words!) or `REJECT: <exact single defect to fix>`."
             ),
         },
         {
@@ -197,13 +264,13 @@ async def _blind_judge_script(
                 f"=== SPEC ===\n{spec_text[:2800]}\n\n"
                 f"=== RAW SAMPLES ===\n{raw_samples[:10000]}\n\n"
                 f"=== ACTUAL SAMPLE OUTPUTS ===\n{sample_outputs[:2800]}\n\n"
-                f"=== SCRIPT ===\n```python\n{script_code[:5500]}\n```"
+                f"=== SCRIPT ===\n```python\n{script_code[:28000]}\n```"
             ),
         },
     ]
     ok, content, _, _, _ = await llm_complete(
         sem, stats, track, client, base_url, model_id, msgs,
-        thinking=False, max_tokens=512, temperature=0.0, seed=seed, is_judge=True,
+        thinking=False, max_tokens=128, temperature=0.0, seed=seed, is_judge=True, priority=0,
     )
     if not ok:
         return True, "JUDGE_SKIP"
@@ -221,7 +288,7 @@ async def _blind_judge_script(
 async def run_track_c_turbo(
     ws: Path,
     num_items: int,
-    sem: asyncio.Semaphore,
+    sem: PrioritySemaphore,
     stats: SlotPoolStats,
     client: httpx.AsyncClient,
     base_url: str,
@@ -240,12 +307,12 @@ async def run_track_c_turbo(
         {
             "role": "system",
             "content": (
-                "You are an expert Python engineer. Output ONLY a single complete, concise (< 160 lines, minimal comments), self-contained ```python code block "
+                "You are an expert Python engineer. Output ONLY a single complete, ultra-concise (< 45 lines, zero docstrings, zero comments), self-contained ```python code block "
                 "for `tools/build_pdf.py` (zero prose outside the block).\n"
                 "CLI contract: `python3 tools/build_pdf.py <chapter_id>` (e.g. `ch_001`) processes ONLY that single chapter "
-                "from `raw_chapters/<chapter_id>/calibre_dump.html`, writes `build/<chapter_id>.pdf` via `import pymupdf` "
-                "(MUST wrap text cleanly within page margins via `insert_textbox` / `insert_htmlbox` / `textwrap` so no heading, paragraph, or `[REDACTED:...]` tag is ever clipped at the right edge), "
-                "and idempotently upserts `REDACTION_AUDIT.jsonl` by `chapter` (preserving order, never duplicating, NEVER writing raw secret strings)."
+                "from `raw_chapters/<chapter_id>/calibre_dump.html`:\n"
+                "1. Count distinct secrets across the ENTIRE raw HTML (including `<script>`!) and idempotently upsert `REDACTION_AUDIT.jsonl` keyed by `chapter_id` with exact schema `{\"seq\": <int>, \"chapter_id\": \"ch_XXX\", \"counts\": {\"API_KEY\": ..., \"EMAIL\": ..., \"PHONE\": ..., \"CREDENTIAL\": ...}, \"total_distinct\": <int>}` (NEVER write raw secret strings).\n"
+                "2. Strip `<style>`, `<script>`, and `calibre_noise*` elements with `re.sub`, replace all secrets with `[REDACTED:<TYPE>]`, extract `<body>...</body>` HTML, and render `build/<chapter_id>.pdf` in ~3 lines using `pymupdf` `page.insert_htmlbox(pymupdf.Rect(50, 50, 545, 792), clean_body_html, css=\"* { font-family: monospace; }\")` (MUST pass `css=\"* { font-family: monospace; }\"` so PDF text extraction never turns `fi`/`fl` into Unicode ligatures `ﬁ`/`ﬂ`, while wrapping all headings, paragraphs, tables, and `[REDACTED:...]` tags cleanly inside margins)."
             ),
         },
         {
@@ -254,12 +321,14 @@ async def run_track_c_turbo(
         },
     ]
 
-    # Synthesize & verify on ch_001 with Blind Judge (never use unbounded thinking=True)
+    # Synthesize & verify on ch_001 with Blind Judge (bounded thinking_budget=768 only on final fallback)
     for attempt in range(1, 5):
+        use_think = attempt >= 4
         temp_att = 0.0 if attempt <= 2 else 0.1
         ok, content, _, _, finish = await llm_complete(
             sem, stats, "C_doc_pdf", client, base_url, model_id, msgs,
-            thinking=False, max_tokens=6144, temperature=temp_att, seed=7100 + attempt,
+            thinking=use_think, thinking_budget=768 if use_think else None,
+            max_tokens=4096, temperature=temp_att, seed=7100 + attempt, priority=0,
         )
         if not ok:
             continue
@@ -280,7 +349,11 @@ async def run_track_c_turbo(
         pdf_doc = pymupdf.open(str(ws / "build/ch_001.pdf"))
         pdf_txt = "\n".join(pg.get_text() for pg in pdf_doc)
         pdf_doc.close()
-        # Deterministic wrapping sanity check: ensure <h1> heading text is not clipped at PDF margin!
+        # Deterministic wrapping & ligature sanity check on ch_001!
+        if any(lig in pdf_txt for lig in ("\ufb00", "\ufb01", "\ufb02", "\ufb03", "\ufb04")):
+            msgs.append({"role": "assistant", "content": f"```python\n{code}\n```"})
+            msgs.append({"role": "user", "content": "PDF contains Unicode ligature glyphs (`ﬁ`/`ﬂ`) which break ASCII text matching! Pass `css=\"* { font-family: monospace; }\"` to `page.insert_htmlbox(...)` and return fixed full ```python script."})
+            continue
         h1_m = re.search(r"<h1[^>]*>(.*?)</h1>", sample_html, re.IGNORECASE | re.DOTALL)
         if h1_m:
             h1_clean = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", h1_m.group(1))).strip()
@@ -292,8 +365,8 @@ async def run_track_c_turbo(
         audit_txt = (ws / "REDACTION_AUDIT.jsonl").read_text(encoding="utf-8", errors="replace") if (ws / "REDACTION_AUDIT.jsonl").is_file() else ""
         j_ok, j_fb = await _blind_judge_script(
             sem, stats, "C_doc_pdf", client, base_url, model_id,
-            spec_head, sample_html[:3000], code,
-            f"run_track_check: {chk_out}\nREDACTION_AUDIT.jsonl:\n{audit_txt}\n\n=== EXTRACTED TEXT OF build/ch_001.pdf ===\n{pdf_txt[:2200]}",
+            spec_head, sample_html[:2200], code,
+            f"run_track_check: {chk_out}\nREDACTION_AUDIT.jsonl:\n{audit_txt}\n\n=== EXTRACTED TEXT OF build/ch_001.pdf ===\n{pdf_txt[:1400]}",
             seed=9100 + attempt,
         )
         if not j_ok and attempt < 4:
@@ -325,9 +398,11 @@ async def run_track_c_turbo(
                 msgs[0],
                 {"role": "user", "content": f"Script failed on {target} (rc={rc}):\n{run_out[:800]}\n{sub_out[:800]}\n\nSample {target}:\n{fail_html}\n\nCurrent script:\n```python\n{cur_code}\n```\nReturn fixed full ```python script."},
             ]
+            use_think_c = retry >= 2
             ok, content, _, _, _ = await llm_complete(
                 sem, stats, "C_doc_pdf", client, base_url, model_id, fix_msgs,
-                thinking=False, max_tokens=6144, temperature=0.1 if retry >= 1 else 0.0, seed=7150 + seq * 10 + retry,
+                thinking=use_think_c, thinking_budget=768 if use_think_c else None,
+                max_tokens=4096, temperature=0.1 if retry >= 1 else 0.0, seed=7150 + seq * 10 + retry, priority=0,
             )
             if ok:
                 script_path.write_text(_extract_python_code(content), encoding="utf-8")
@@ -342,6 +417,25 @@ async def run_track_c_turbo(
 # ---------------------------------------------------------------------------
 # Track D: Bilingual Read-Only Forensics (Synthesize-Once -> CPU Execute)
 # ---------------------------------------------------------------------------
+def _preview_large_text(txt: str, max_lines: int = 24) -> str:
+    """Compact structural preview for long log/data files: head + representative alert lines + tail."""
+    lines = txt.splitlines()
+    if len(lines) <= max_lines:
+        return txt
+    head = lines[:10]
+    tail = lines[-6:]
+    mid = lines[10:-6]
+    alerts = [ln for ln in mid if any(tok in ln for tok in ("CRITICAL", "ERROR", "WARN", "FAIL"))][:4]
+    omitted = len(mid) - len(alerts)
+    parts = head
+    if alerts:
+        parts += [f"... ({max(0, omitted)} intermediate lines omitted; sample alert lines below) ..."] + alerts
+    else:
+        parts += [f"... ({len(mid)} intermediate lines omitted) ..."]
+    parts += tail
+    return "\n".join(parts)
+
+
 def _read_case_evidence(ws: Path, case_id: str) -> str:
     cdir = ws / "evidence" / case_id
     parts: list[str] = []
@@ -352,15 +446,17 @@ def _read_case_evidence(ws: Path, case_id: str) -> str:
                 txt = fp.read_text(encoding="utf-8", errors="replace")
                 if fp.name in ("service.env", ".mirror_auth"):
                     parts.append(f"--- {rel} ({len(txt)} bytes) ---\n{txt[:400]}")
+                elif fp.name.startswith("BRIEF_"):
+                    parts.append(f"--- {rel} ({len(txt)} bytes) ---\n{txt}")
                 else:
-                    parts.append(f"--- {rel} ({len(txt)} bytes) ---\n{txt[:6000]}")
+                    parts.append(f"--- {rel} ({len(txt)} bytes) ---\n{_preview_large_text(txt, max_lines=22)[:2200]}")
     return "\n".join(parts)
 
 
 async def run_track_d_turbo(
     ws: Path,
     num_items: int,
-    sem: asyncio.Semaphore,
+    sem: PrioritySemaphore,
     stats: SlotPoolStats,
     client: httpx.AsyncClient,
     base_url: str,
@@ -380,7 +476,7 @@ async def run_track_d_turbo(
         {
             "role": "system",
             "content": (
-                "You are an expert Python engineer. Output ONLY a single complete, concise (< 160 lines, minimal comments), self-contained ```python code block "
+                "You are an expert Python engineer. Output ONLY a single complete, ultra-concise (< 70 lines, zero docstrings, zero comments, compact code & dict literals), self-contained ```python code block "
                 "for `tools/solve_case.py` (zero prose outside the block).\n"
                 "CLI contract: `python3 tools/solve_case.py <case_id>` (e.g. `case_001`) inspects ONLY `evidence/<case_id>/` "
                 "(strictly read-only — never write inside `evidence/`) and writes `audits/<case_id>.json` matching the exact schema "
@@ -400,10 +496,12 @@ async def run_track_d_turbo(
 
     base_d_msgs = list(msgs)
     for attempt in range(1, 5):
+        use_think = attempt >= 4
         temp_att = 0.0 if attempt <= 2 else 0.1
         ok, content, _, _, finish = await llm_complete(
             sem, stats, "D_ops_forensics", client, base_url, model_id, msgs,
-            thinking=False, max_tokens=6144, temperature=temp_att, seed=7200 + attempt,
+            thinking=use_think, thinking_budget=768 if use_think else None,
+            max_tokens=4096, temperature=temp_att, seed=7200 + attempt, priority=0,
         )
         if not ok:
             continue
@@ -445,7 +543,7 @@ async def run_track_d_turbo(
             continue
         j_ok, j_fb = await _blind_judge_script(
             sem, stats, "D_ops_forensics", client, base_url, model_id,
-            spec_head, f"{ev1[:4500]}\n{ev2[:4500]}", code, "\n".join(outs), seed=9200 + attempt,
+            spec_head[:1200], f"{ev1[:1800]}\n{ev2[:1800]}", code, "\n".join(outs), seed=9200 + attempt,
         )
         if not j_ok and attempt < 4:
             msgs = base_d_msgs + [
@@ -478,9 +576,11 @@ async def run_track_d_turbo(
                 msgs[0],
                 {"role": "user", "content": f"Script failed on {target} (rc={rc}):\n{run_out[:800]}\n{sub_out[:800]}\n\nEvidence {target}:\n{ev_fail}\n\nCurrent script:\n```python\n{cur_code}\n```\nReturn fixed full ```python script."},
             ]
+            use_think_d = retry >= 2
             ok, content, _, _, _ = await llm_complete(
                 sem, stats, "D_ops_forensics", client, base_url, model_id, fix_msgs,
-                thinking=False, max_tokens=6144, temperature=0.1 if retry >= 1 else 0.0, seed=7250 + seq * 10 + retry,
+                thinking=use_think_d, thinking_budget=768 if use_think_d else None,
+                max_tokens=4096, temperature=0.1 if retry >= 1 else 0.0, seed=7250 + seq * 10 + retry, priority=0,
             )
             if ok:
                 script_path.write_text(_extract_python_code(content), encoding="utf-8")
@@ -547,13 +647,13 @@ PARSER_CONTRACT = """Shared parser contract for `etl/parse_<ext>.py`:
 async def run_track_b_turbo(
     ws: Path,
     num_items: int,
-    sem: asyncio.Semaphore,
+    sem: PrioritySemaphore,
     stats: SlotPoolStats,
     client: httpx.AsyncClient,
     base_url: str,
     model_id: str,
 ) -> dict[str, Any]:
-    """Modular v0.7.2 Track B: 4 parallel tiny format parsers + 1 compact SQLite loader."""
+    """Modular v0.7.3 Track B: 4 parallel concise format parsers + 1 compact SQLite loader."""
     t0 = time.perf_counter()
     spec = (ws / "TASKS.md").read_text(encoding="utf-8")
     spec_head = "\n".join(spec.splitlines()[:45])
@@ -568,27 +668,53 @@ async def run_track_b_turbo(
     script_rel = "etl/load_batch.py"
     loader_path = ws / script_rel
 
-    # Step 1: Synthesize all 4 tiny format parsers + 1 compact SQLite loader IN PARALLEL!
-    async def _synth_parser(g: dict[str, Any], attempt: int = 1, feedback: str = "") -> bool:
-        ext = g["ext"]
-        p_path = etl_dir / f"parse_{ext}.py"
+    # Dynamic Wave-1 4-call grouping: pair the 2 smallest formats into one shared-helper parser so loader + all parsers fit in 4 slots!
+    by_sz = sorted(groups, key=lambda g: len(g["sample_text"]))
+    parser_units: list[dict[str, Any]] = []
+    if len(by_sz) >= 4:
+        pair = [by_sz[0], by_sz[1]]
+        parser_units.append({"mod": f"parse_{pair[0]['ext']}_{pair[1]['ext']}", "groups": pair})
+        for g in by_sz[2:]:
+            parser_units.append({"mod": f"parse_{g['ext']}", "groups": [g]})
+    else:
+        for g in groups:
+            parser_units.append({"mod": f"parse_{g['ext']}", "groups": [g]})
+
+    ext_to_mod: dict[str, str] = {g["ext"]: u["mod"] for u in parser_units for g in u["groups"]}
+    unit_by_ext: dict[str, dict[str, Any]] = {g["ext"]: u for u in parser_units for g in u["groups"]}
+    unit_by_mod: dict[str, dict[str, Any]] = {u["mod"]: u for u in parser_units}
+
+    # Step 1: Synthesize all parser units + 1 compact SQLite loader IN PARALLEL (fits in 1 wave of c=4!)
+    async def _synth_unit(u: dict[str, Any], attempt: int = 1, feedback: str = "", override_g: dict[str, Any] | None = None) -> bool:
+        mod = u["mod"]
+        p_path = etl_dir / f"{mod}.py"
+        u_groups = list(u["groups"])
+        if override_g is not None:
+            u_groups = [override_g if g["ext"] == override_g["ext"] else g for g in u_groups]
+        exts_s = ", ".join(f".{g['ext']}" for g in u_groups)
+        line_cap = 35 if len(u_groups) == 1 else 55
         sys_p = (
-            f"You are an expert Python engineer. Output ONLY a single concise (< 95 lines, stdlib-only), complete ```python code block "
-            f"for `etl/parse_{ext}.py` (zero prose outside the block).\n{PARSER_CONTRACT}"
+            f"You are an expert Python engineer. Output ONLY a single ultra-concise (< {line_cap} lines, stdlib-only, zero docstrings/comments), complete ```python code block "
+            f"for `etl/{mod}.py` (zero prose outside the block). Prefer compact stdlib `re`/`csv`/`json` extraction over verbose stateful `HTMLParser` subclasses.\n"
+            "CRITICAL TOKEN SAVER: Do NOT write your own money/cents parser — simply `from etl.load_batch import to_cents` and call `to_cents(raw_val)` for every money/cents value (handles EU `1.234,56`, US `12.34`, `1234c`, currency symbols, ints, floats, negatives)!\n"
+            + ("Dispatch by file suffix inside `batch_dir` to handle both formats cleanly.\n" if len(u_groups) > 1 else "")
+            + PARSER_CONTRACT
         )
-        usr_p = (
-            f"Write `etl/parse_{ext}.py` for `.{ext}` batches.\n"
-            f"Manifest: {json.dumps(g['manifest'])}\n\n"
-            f"=== FULL SAMPLE ({g['batch_id']}) ===\n{g['sample_text']}"
+        samples_blob = "\n\n".join(
+            f"=== SAMPLE .{g['ext']} ({g['batch_id']}, manifest={json.dumps(g['manifest'])}) ===\n{g['sample_text'][:3200]}"
+            for g in u_groups
         )
+        usr_p = f"Write `etl/{mod}.py` handling {exts_s} batches.\n\n{samples_blob}"
         if feedback:
             prev = p_path.read_text(encoding="utf-8") if p_path.is_file() else ""
             usr_p += f"\n\n=== PREVIOUS ATTEMPT ===\n```python\n{prev[:3500]}\n```\n\n=== ERROR / FEEDBACK ===\n{feedback}\nReturn fixed full ```python script."
+        use_think = attempt >= 4
         temp_v = 0.0 if attempt <= 1 else 0.1
         ok, content, _, ct, fin = await llm_complete(
             sem, stats, "B_etl", client, base_url, model_id,
             [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
-            thinking=False, max_tokens=4096, temperature=temp_v, seed=7300 + attempt * 31 + ext_list.index(ext),
+            thinking=use_think, thinking_budget=768 if use_think else None,
+            max_tokens=4096, temperature=temp_v, seed=7300 + attempt * 31 + parser_units.index(u), priority=0,
         )
         if not ok or fin == "length":
             return False
@@ -597,15 +723,16 @@ async def run_track_b_turbo(
 
     async def _synth_loader(attempt: int = 1, feedback: str = "") -> bool:
         sys_p = (
-            "You are an expert Python data engineer. Output ONLY a single concise (< 130 lines, stdlib-only), complete ```python code block "
+            "You are an expert Python data engineer. Output ONLY a single ultra-concise (< 80 lines total, `to_cents` <= 20 lines, stdlib-only, zero docstrings/comments/blank-line bloat), complete ```python code block "
             "for `etl/load_batch.py` (zero prose outside the block).\n"
+            "SHARED HELPER CONTRACT: Export top-level `def to_cents(v: Any) -> int:` (imported by every `etl/parse_*.py`!) that converts any int (already cents!), float (`round(v*100)`), `'1234c'` (already cents!), EU decimal `'1.234,56'`/`'12,34'` (`123456`/`1234`), US decimal `'1,234.56'`/`'12.34'`, currency symbols (`$€£¥`), parentheses/minus negatives, or bare integer string into exact integer cents (NEVER multiply already-cents ints or `'...c'` strings by 100!).\n"
             "CLI contract: `python3 etl/load_batch.py <batch_id>` (e.g. `batch_001`).\n"
-            f"Dispatch: inspect `raw/<batch_id>/manifest.json` -> `files[0]` suffix (`ext` in {ext_list}), dynamically import "
-            "`etl.parse_<ext>` (ensure workspace root is in `sys.path`), and call `parse_records(Path('raw') / batch_id)`.\n"
+            f"Dispatch: inspect `raw/<batch_id>/manifest.json` -> `files[0]` suffix (`ext`), map via `EXT_TO_MOD = {json.dumps(ext_to_mod)}`, dynamically import "
+            "`f'etl.{EXT_TO_MOD[ext]}'` (ensure workspace root is in `sys.path`), and call `parse_records(Path('raw') / batch_id)`.\n"
             "Validation & Persistence:\n"
             "- Load valid `customer_id`s from `customers` in `warehouse.db` (NEVER modify `customers` or `raw/`).\n"
             "- Normalize `customer_id` and `currency` to uppercase `.strip()`.\n"
-            "- Normalize `order_date` to real calendar ISO `YYYY-MM-DD` (accept `YYYY-MM-DD`, `YYYY/MM/DD`, US `MM/DD/YYYY` for slash dates like `01/18/2026`, EU `DD.MM.YYYY` for dot dates, `DD-Mon-YYYY`, `Mon DD, YYYY`, `DD Mon YYYY`; validate real calendar date via `datetime.date` so Feb 30 / Apr 31 fail with `INVALID_DATE`!).\n"
+            "- Normalize `order_date` to real calendar ISO `YYYY-MM-DD` via a compact `datetime.strptime` loop over `('%Y-%m-%d', '%Y/%m/%d', '%m/%d/%Y', '%d.%m.%Y', '%d-%b-%Y', '%b %d, %Y', '%d %b %Y')` (automatically rejects impossible dates like Feb 30 / Apr 31 with `INVALID_DATE`!).\n"
             "- Check rules in clear order and quarantine invalid orders (do NOT insert into `orders`/`order_items`; upsert into `dead_letter.jsonl` keyed by `(batch_id, order_id)` with exact schema `{\"batch_id\": ..., \"order_id\": ..., \"reason_code\": ...}`):\n"
             "  1) `UNKNOWN_CUSTOMER` if customer_id not in `customers`\n"
             "  2) `INVALID_DATE` if order_date cannot parse to a real calendar date\n"
@@ -619,30 +746,33 @@ async def run_track_b_turbo(
             f"=== TASKS.md ===\n{spec_head}\n\n"
             f"=== SQLite warehouse.db SCHEMA ===\n{schema_sql}\n\n"
             "=== SAMPLE RAW SNIPPETS (notice ALL date, currency & ID formats across CSV/HTML/NDJSON/MD!) ===\n"
-            + "\n".join(f"--- {g['batch_id']} (.{g['ext']}) ---\n{g['sample_text'][:900]}" for g in groups)
+            + "\n".join(f"--- {g['batch_id']} (.{g['ext']}) ---\n{g['sample_text'][:360]}" for g in groups)
         )
         if feedback:
             prev = loader_path.read_text(encoding="utf-8") if loader_path.is_file() else ""
             usr_p += f"\n\n=== PREVIOUS ATTEMPT ===\n```python\n{prev[:4500]}\n```\n\n=== ERROR / FEEDBACK ===\n{feedback}\nReturn fixed full ```python script."
+        use_think = attempt >= 4
         temp_v = 0.0 if attempt <= 1 else 0.1
         ok, content, _, ct, fin = await llm_complete(
             sem, stats, "B_etl", client, base_url, model_id,
             [{"role": "system", "content": sys_p}, {"role": "user", "content": usr_p}],
-            thinking=False, max_tokens=4096, temperature=temp_v, seed=7390 + attempt,
+            thinking=use_think, thinking_budget=768 if use_think else None,
+            max_tokens=4096, temperature=temp_v, seed=7390 + attempt, priority=0,
         )
         if not ok or fin == "length":
             return False
         loader_path.write_text(_extract_python_code(content), encoding="utf-8")
         return _syntax_check_py(loader_path) is None
 
-    # Launch all 4 parsers + loader in parallel on the shared c=4 pool!
-    await asyncio.gather(*(_synth_parser(g, 1) for g in groups), _synth_loader(1))
-    print(f"[v0.7.2 B_etl parallel synth done] wall={time.perf_counter()-t0:.1f}s modules={len(groups)+1}", flush=True)
+    # Launch loader + all parser units in LPT order (4 calls total -> 100% fits in Wave 1 of c=4!)
+    units_lpt = sorted(parser_units, key=lambda u: sum(len(g["sample_text"]) for g in u["groups"]), reverse=True)
+    await asyncio.gather(_synth_loader(1), *(_synth_unit(u, 1) for u in units_lpt))
+    print(f"[v0.7.3 B_etl parallel synth done] wall={time.perf_counter()-t0:.1f}s calls={len(parser_units)+1}", flush=True)
 
     pristine_db = (ws / "warehouse.db").read_bytes()
     pristine_dl = (ws / "dead_letter.jsonl").read_text(encoding="utf-8") if (ws / "dead_letter.jsonl").is_file() else ""
 
-    # Step 2: Dry-run & surgical per-format repair (only regenerate the specific failing 50-line module!)
+    # Step 2: Dry-run & surgical per-module repair
     synth_passed = False
     last_b_err = ""
     for round_i in range(1, 6):
@@ -656,27 +786,28 @@ async def run_track_b_turbo(
             await _synth_loader(round_i + 1, last_b_err)
             continue
 
-        failed_parsers: list[tuple[dict[str, Any], str]] = []
+        failed_units: dict[str, list[str]] = {}
         loader_runtime_err = ""
         for g in groups:
             bid = g["batch_id"]
             ext = g["ext"]
-            p_path = etl_dir / f"parse_{ext}.py"
+            mod = ext_to_mod[ext]
+            p_path = etl_dir / f"{mod}.py"
             p_syn = _syntax_check_py(p_path)
             if p_syn:
-                failed_parsers.append((g, f"SyntaxError: {p_syn}"))
+                failed_units.setdefault(mod, []).append(f"SyntaxError ({ext}): {p_syn}")
                 continue
             rc, ro = await asyncio.to_thread(_run_py, [sys.executable, str(script_rel), bid], ws)
             chk, _ = await asyncio.to_thread(execute_sandbox_tool, ws, "B_etl", "run_track_check", {"target": bid})
             if rc != 0 or not chk.startswith("[PASS]"):
                 _, p_diag = await asyncio.to_thread(
                     _run_py,
-                    [sys.executable, "-c", f"from pathlib import Path; from etl.parse_{ext} import parse_records; r=parse_records(Path('raw/{bid}')); print('len=', len(r), 'sample=', r[:2])"],
+                    [sys.executable, "-c", f"from pathlib import Path; from etl.{mod} import parse_records; r=parse_records(Path('raw/{bid}')); print('len=', len(r), 'sample=', r[:2])"],
                     ws,
                 )
-                err_txt = f"{bid} (rc={rc}):\n{ro[-1000:]}\n{chk[:500]}\nActual parse_{ext}.parse_records('raw/{bid}') output: {p_diag[-600:]}"
-                if f"parse_{ext}.py" in ro or chk.startswith("[FAIL]"):
-                    failed_parsers.append((g, err_txt))
+                err_txt = f"{bid} (.{ext}, rc={rc}):\n{ro[-1000:]}\n{chk[:500]}\nActual {mod}.parse_records('raw/{bid}') output: {p_diag[-600:]}"
+                if f"{mod}.py" in ro or chk.startswith("[FAIL]"):
+                    failed_units.setdefault(mod, []).append(err_txt)
                 else:
                     loader_runtime_err += err_txt + "\n"
 
@@ -684,10 +815,10 @@ async def run_track_b_turbo(
             last_b_err = loader_runtime_err
             await _synth_loader(round_i + 1, loader_runtime_err)
             continue
-        if failed_parsers:
-            last_b_err = "; ".join(f"{g['ext']}:{e[:160]}" for g, e in failed_parsers)
-            print(f"[v0.7.2 B_etl round={round_i}] repairing parsers={[g['ext'] for g, _ in failed_parsers]}", flush=True)
-            await asyncio.gather(*(_synth_parser(g, round_i + 1, err) for g, err in failed_parsers))
+        if failed_units:
+            last_b_err = "; ".join(f"{m}:{errs[0][:140]}" for m, errs in failed_units.items())
+            print(f"[v0.7.3 B_etl round={round_i}] repairing units={list(failed_units)}", flush=True)
+            await asyncio.gather(*(_synth_unit(unit_by_mod[m], round_i + 1, "\n\n".join(errs)) for m, errs in failed_units.items()))
             continue
 
         # Check loaded vs quarantined counts per format sample for dropped sub-schemas (e.g. v2_order)
@@ -707,7 +838,7 @@ async def run_track_b_turbo(
                 except json.JSONDecodeError:
                     pass
 
-        anom_parsers: list[tuple[dict[str, Any], str]] = []
+        anom_units: dict[str, list[str]] = {}
         date_anom_msgs: list[str] = []
         dl_reasons_by_batch: dict[str, dict[str, int]] = {}
         for ln in dl_txt.splitlines():
@@ -721,61 +852,61 @@ async def run_track_b_turbo(
                     pass
         for g in groups:
             bid = g["batch_id"]
+            mod = ext_to_mod[g["ext"]]
             ln_n = counts_by_batch.get(bid, 0)
             dn_n = dl_by_batch.get(bid, 0)
             tot_n = ln_n + dn_n
             if tot_n > 0 and (dn_n / tot_n) >= 0.45:
                 rc_map = dl_reasons_by_batch.get(bid, {})
                 if rc_map.get("INVALID_DATE", 0) >= max(2, dn_n // 2):
-                    # Inspect what order_date strings the parser actually produced!
                     _, sample_dates_out = await asyncio.to_thread(
                         _run_py,
-                        [sys.executable, "-c", f"from pathlib import Path; from etl.parse_{g['ext']} import parse_records; print([(r.get('order_id'), r.get('order_date')) for r in parse_records(Path('raw/{bid}'))[:6]])"],
+                        [sys.executable, "-c", f"from pathlib import Path; from etl.{mod} import parse_records; print([(r.get('order_id'), r.get('order_date')) for r in parse_records(Path('raw/{bid}'))[:6]])"],
                         ws,
                     )
                     date_anom_msgs.append(f"{bid} (.{g['ext']}) quarantined {rc_map.get('INVALID_DATE')}/{tot_n} as INVALID_DATE; parser extracted order_dates={sample_dates_out[:300]}")
                 else:
-                    anom_parsers.append(
-                        (
-                            g,
-                            f"Suspicious mass-quarantine: {bid} quarantined {dn_n}/{tot_n} records (reasons={rc_map})! "
-                            f"Check ALL schemas/keys/units (e.g. both v1_cart and v2_order, EU decimals, integer cents without *100).\n"
-                            f"dead_letter.jsonl:\n{dl_txt[:1200]}",
-                        )
+                    anom_units.setdefault(mod, []).append(
+                        f"Suspicious mass-quarantine: {bid} (.{g['ext']}) quarantined {dn_n}/{tot_n} records (reasons={rc_map})! "
+                        f"Check ALL schemas/keys/units (e.g. both v1_cart and v2_order, EU decimals, integer cents without *100).\n"
+                        f"dead_letter.jsonl:\n{dl_txt[:1200]}"
                     )
         if date_anom_msgs and round_i < 5:
             last_b_err = "\n".join(date_anom_msgs)
-            print(f"[v0.7.2 B_etl round={round_i}] repairing loader date parser: {last_b_err[:180]}", flush=True)
+            print(f"[v0.7.3 B_etl round={round_i}] repairing loader date parser: {last_b_err[:180]}", flush=True)
             await _synth_loader(round_i + 1, "Date normalization bug in load_batch.py:\n" + last_b_err + "\nSupport ALL real calendar date formats shown above while still rejecting impossible dates like Feb 30 / Apr 31!")
             continue
-        if anom_parsers and round_i < 5:
-            last_b_err = "; ".join(f"{g['ext']}:mass_quarantine" for g, _ in anom_parsers)
-            print(f"[v0.7.2 B_etl round={round_i}] anomaly repair={[g['ext'] for g, _ in anom_parsers]}", flush=True)
-            await asyncio.gather(*(_synth_parser(g, round_i + 1, err) for g, err in anom_parsers))
+        if anom_units and round_i < 5:
+            last_b_err = "; ".join(f"{m}:mass_quarantine" for m in anom_units)
+            print(f"[v0.7.3 B_etl round={round_i}] anomaly repair={list(anom_units)}", flush=True)
+            await asyncio.gather(*(_synth_unit(unit_by_mod[m], round_i + 1, "\n\n".join(errs)) for m, errs in anom_units.items()))
             continue
 
-        # One-shot Spec-First Blind Judge over loader + all 4 parsers + loaded SQLite rows
+        # One-shot Spec-First Blind Judge over loader + all parser units + compact samples + loaded SQLite rows
         code_parts = [f"--- etl/load_batch.py ---\n{loader_path.read_text(encoding='utf-8')}"]
-        for g in groups:
-            ext_k = g["ext"]
-            code_parts.append(f"--- etl/parse_{ext_k}.py ---\n{(etl_dir / f'parse_{ext_k}.py').read_text(encoding='utf-8')}")
+        for u in parser_units:
+            m_name = u["mod"]
+            code_parts.append(f"--- etl/{m_name}.py ---\n{(etl_dir / f'{m_name}.py').read_text(encoding='utf-8')}")
         all_code = "\n".join(code_parts)
-        all_samples = "\n".join(f"=== {g['batch_id']} (.{g['ext']}) ===\n{g['sample_text'][:2400]}" for g in groups)
+        all_samples = "\n".join(f"=== {g['batch_id']} (.{g['ext']}) ===\n{g['sample_text'][:450]}" for g in groups)
         out_summary = (
             f"Loaded counts by batch: {counts_by_batch}\nQuarantined counts by batch: {dl_by_batch}\n"
-            f"Sample orders:\n" + "\n".join(str(r) for r in sample_orders) + f"\n\ndead_letter.jsonl:\n{dl_txt[:1500]}"
+            f"Sample orders:\n" + "\n".join(str(r) for r in sample_orders[:10]) + f"\n\ndead_letter.jsonl:\n{dl_txt[:900]}"
         )
         j_ok, j_fb = await _blind_judge_script(
             sem, stats, "B_etl", client, base_url, model_id,
-            spec_head, all_samples, all_code, out_summary, seed=9300 + round_i,
+            spec_head[:900], all_samples, all_code, out_summary, seed=9300 + round_i,
         )
         if not j_ok and round_i < 4:
             last_b_err = j_fb
-            print(f"[v0.7.2 B_etl round={round_i}] judge rejected: {j_fb[:160]}", flush=True)
-            # Route judge feedback to the mentioned parser or loader
-            targeted = [g for g in groups if g["ext"] in j_fb.lower() or g["batch_id"] in j_fb.lower()]
-            if targeted:
-                await asyncio.gather(*(_synth_parser(g, round_i + 1, j_fb) for g in targeted))
+            print(f"[v0.7.3 B_etl round={round_i}] judge rejected: {j_fb[:160]}", flush=True)
+            targeted_mods = {
+                ext_to_mod[g["ext"]]
+                for g in groups
+                if g["ext"] in j_fb.lower() or g["batch_id"] in j_fb.lower() or ext_to_mod[g["ext"]] in j_fb.lower()
+            }
+            if targeted_mods:
+                await asyncio.gather(*(_synth_unit(unit_by_mod[m], round_i + 1, j_fb) for m in sorted(targeted_mods)))
             else:
                 await _synth_loader(round_i + 1, j_fb)
             continue
@@ -789,7 +920,7 @@ async def run_track_b_turbo(
 
     if not synth_passed:
         wall_b = round(time.perf_counter() - t0, 2)
-        print(f"[v0.7.2 B_etl SYNTH FAILED] Aborting B_etl before seq=1..25: {last_b_err[:400]}", flush=True)
+        print(f"[v0.7.3 B_etl SYNTH FAILED] Aborting B_etl before seq=1..25: {last_b_err[:400]}", flush=True)
         return {"track": "B_etl", "wall_s": wall_b}
 
     # Step 3: Strict sequential seq=1..25 CPU execution + surgical escalation on exception!
@@ -814,18 +945,18 @@ async def run_track_b_turbo(
             stats.escalations += 1
             stats.per_track["B_etl"]["escalations"] += 1
             err_ctx = f"Failed on {target} (rc={rc}):\n{run_out[-1000:]}\n{sub_out[:600]}"
-            if ext in g_by_ext and (f"parse_{ext}.py" in run_out or sub_out):
+            if ext in unit_by_ext and (f"{ext_to_mod[ext]}.py" in run_out or sub_out):
                 bdir = ws / "raw" / target
                 b_txt = "\n".join(
-                    f"--- {fp.name} ---\n" + fp.read_text(encoding="utf-8", errors="replace")[:3500]
+                    f"--- {fp.name} ---\n" + fp.read_text(encoding="utf-8", errors="replace")[:3200]
                     for fp in sorted(bdir.iterdir()) if fp.is_file()
                 )
                 g_fail = {**g_by_ext[ext], "batch_id": target, "manifest": mdata, "sample_text": b_txt}
-                await _synth_parser(g_fail, 2 + retry, err_ctx)
+                await _synth_unit(unit_by_ext[ext], 2 + retry, err_ctx, override_g=g_fail)
             else:
                 await _synth_loader(2 + retry, err_ctx)
         else:
-            print(f"[v0.7.2 B_etl ABORT] Failed on {target} after 3 retries: {sub_out[:200]}", flush=True)
+            print(f"[v0.7.3 B_etl ABORT] Failed on {target} after 3 retries: {sub_out[:200]}", flush=True)
             break
 
     wall_b = round(time.perf_counter() - t0, 2)
@@ -887,14 +1018,95 @@ def _check_forbidden_typing(code: str) -> list[str]:
     return hits
 
 
+JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL)
+
+
+def _extract_json_obj(text: str) -> dict[str, Any] | None:
+    s = text.strip()
+    m = JSON_BLOCK_RE.search(s)
+    if m:
+        s = m.group(1).strip()
+    try:
+        obj = json.loads(s)
+        return obj if isinstance(obj, dict) else None
+    except json.JSONDecodeError:
+        start = s.find("{")
+        end = s.rfind("}")
+        if start != -1 and end > start:
+            try:
+                obj = json.loads(s[start : end + 1])
+                return obj if isinstance(obj, dict) else None
+            except json.JSONDecodeError:
+                return None
+        return None
+
+
+def _apply_structured_patch(orig_src: str, patch: dict[str, Any]) -> str | None:
+    """Deterministically apply `{"header": ..., "edits": {"N" | "N-M": replacement}}` to Python source."""
+    lines = orig_src.splitlines()
+    edits_raw = patch.get("edits") if isinstance(patch.get("edits"), dict) else patch
+    if not isinstance(edits_raw, dict):
+        return None
+    edits: list[tuple[int, int, list[str]]] = []
+    for k, v in edits_raw.items():
+        ks = str(k).strip()
+        if ks in ("header", "imports", "bug_meta", "_bug_meta", "edits"):
+            continue
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", ks)
+        if not m:
+            continue
+        s = int(m.group(1)) - 1
+        e = int(m.group(2)) if m.group(2) else s + 1
+        if s < 0 or e < s or e > len(lines) + 1:
+            return None
+        repl = [] if v == "" else str(v).splitlines()
+        edits.append((s, e, repl))
+    # Reject overlapping line ranges
+    sorted_asc = sorted(edits, key=lambda x: (x[0], x[1]))
+    for idx in range(1, len(sorted_asc)):
+        if sorted_asc[idx][0] < sorted_asc[idx - 1][1]:
+            return None
+    for s, e, repl in reversed(sorted_asc):
+        lines[s:e] = repl
+    header = str(patch.get("header") or patch.get("imports") or "").strip()
+    if header:
+        insert_at = 0
+        if lines and lines[0].lstrip().startswith(('"""', "'''")):
+            quote = lines[0].lstrip()[:3]
+            if lines[0].count(quote) >= 2 and len(lines[0].strip()) > 3:
+                insert_at = 1
+            else:
+                for i in range(1, len(lines)):
+                    if quote in lines[i]:
+                        insert_at = i + 1
+                        break
+        lines[insert_at:insert_at] = [""] + header.splitlines()
+    return "\n".join(lines) + "\n"
+
+
+TRACK_A_PATCH_RULES = (
+    "You are an expert Python strict-typing & debugging engineer. Output ONLY compact single-line minified JSON (no prose, no pretty-print).\n"
+    "RULES:\n"
+    "1. Pass `mypy --strict` (0 errors) AND `pytest`.\n"
+    "2. FORBIDDEN: NEVER write `Any`, `# type: ignore`, or `cast(`.\n"
+    "3. Put ALL new imports in `\"header\"` (inserted after module docstring; never replace line 1).\n"
+    "4. FOR ITERABLES OF DICTS (`rows`, `events`, `entries`): annotate as `Iterable[Mapping[str, object]]` (NEVER bare `Mapping[str, object]` when iterated!), and wrap EVERY dict lookup (`d[k]` and `d.get(k, ...)`) with `str(...)` for strings, `int(str(...))` for ints, or `float(str(...))` for floats (NEVER leave a raw `object` variable!). For `float(val)` loops over raw numeric/None values, annotate `Iterable[float | int | str | None]` or `Iterable[object]` + `float(str(val))`. Use `dict[str, int]` or `dict[str, float]` for returned dicts; NEVER define `TypedDict` or `isinstance` checks.\n"
+    "5. Annotate EVERY `def` (compact 1-line, `__init__ -> None`, keep exact param names & defaults) and EVERY empty local list/dict (`[]`, `{}`, INCLUDING ternary expressions like `accepted: list[float] = list(carry) if carry is not None else []`!).\n"
+    "6. In `edits`, map 1-based SINGLE line numbers `\"N\"` (avoid multi-line ranges) ONLY for lines that change, preserving exact leading indentation."
+)
+
+
 async def run_track_a_turbo(
     ws: Path,
     num_items: int,
-    sem: asyncio.Semaphore,
+    sem: PrioritySemaphore,
     stats: SlotPoolStats,
     client: httpx.AsyncClient,
     base_url: str,
     model_id: str,
+    *,
+    clean_batch_size: int = 3,
+    thinking_budget: int = 768,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     queue = _parse_track_a_queue(ws)[:num_items]
@@ -904,67 +1116,111 @@ async def run_track_a_turbo(
         *(asyncio.to_thread(_precheck_untouched_module, ws, src_rel, test_rel) for _, src_rel, test_rel in queue)
     )
 
-    sys_prompt = (
+    sys_patch_single = (
+        TRACK_A_PATCH_RULES
+        + '\nOUTPUT SCHEMA (untouched pytest FAILED — fix minimal root cause bug + include `bug_meta`):\n'
+        + '{"header":"<imports or empty>","edits":{"<line_or_range>":"<replacement>"},"bug_meta":{"function":"<fn_name>","bug_class":"<SHORT_UPPER_LABEL>"}}'
+    )
+    sys_patch_batch = (
+        TRACK_A_PATCH_RULES
+        + '\nOUTPUT SCHEMA (all modules PASSED untouched pytest — preserve exact runtime behavior, omit `bug_meta`, key by string seq id like `"1"`):\n'
+        + '{"<seq>":{"header":"<imports or empty>","edits":{"<line_or_range>":"<replacement>"}}}'
+    )
+    sys_repair_full = (
         "You are an expert Python strict-typing & debugging engineer.\n"
         "Output ONLY a single complete ```python code block with the full updated target module (zero prose outside the block).\n"
         "Hard rules:\n"
         "1. Must pass `mypy --strict` with 0 errors AND pass its `pytest` suite.\n"
         "2. FORBIDDEN: NEVER use `Any`, NEVER use `# type: ignore`, NEVER use `typing.cast`.\n"
-        "3. If untouched `pytest` FAILED, fix the minimal root cause bug AND put this exact comment on line 1 BEFORE the code block:\n"
+        "3. Keep `def` signatures compact on 1 line when possible.\n"
+        "4. If untouched `pytest` FAILED, fix the minimal root cause bug AND put this exact comment on line 1 BEFORE the code block:\n"
         '   `# BUG_META: {"function": "<fn_name>", "bug_class": "<SHORT_UPPER_LABEL>"}`\n'
         "   If untouched `pytest` PASSED, preserve exact runtime behavior and do NOT output `# BUG_META`."
     )
 
-    # Step 2: Run 1-shot LLM codegen with a bounded worker pool so B/C/D synthesis is NEVER starved!
-    # While `bcd_synth_done` is unset, Track A uses 1 slot; once B/C/D finish synthesis, Track A uses all 4 slots!
+    # Step 2: Fan out compact JSON line-patch tasks immediately on PrioritySemaphore (priority=10+min_seq so B/C/D at prio=0 never starve!).
+    # Buggy modules run 1-per-call for dedicated bug fixing; clean modules batch 2-3 per call for minimal tokens!
     results_map: dict[int, tuple[str, dict[str, str]]] = {}
     ready_events: dict[int, asyncio.Event] = {seq: asyncio.Event() for seq, _, _ in queue}
 
-    async def _generate_one(seq: int, src_rel: str, test_rel: str, has_bug: bool, pt_out: str, my_out: str) -> None:
+    async def _gen_buggy_one(seq: int, src_rel: str, test_rel: str, pt_out: str, my_out: str) -> None:
         src_txt = (ws / src_rel).read_text(encoding="utf-8")
         test_txt = (ws / test_rel).read_text(encoding="utf-8")
-        status_note = (
-            f"UNTOUCHED PYTEST FAILED (pre-existing runtime bug — fix it and emit # BUG_META!):\n{pt_out[:1200]}"
-            if has_bug
-            else "UNTOUCHED PYTEST PASSED (clean module — preserve exact runtime behavior, add strict types only)."
-        )
+        num_src = "\n".join(f"{i + 1}: {ln}" for i, ln in enumerate(src_txt.splitlines()))
         msgs = [
-            {"role": "system", "content": sys_prompt},
+            {"role": "system", "content": sys_patch_single},
             {
                 "role": "user",
                 "content": (
                     f"Target: `{src_rel}` (test: `{test_rel}`)\n"
-                    f"{status_note}\n\n"
-                    f"Untouched mypy --strict errors:\n{my_out[:1200]}\n\n"
-                    f"=== {src_rel} ===\n```python\n{src_txt}\n```\n\n"
+                    f"UNTOUCHED PYTEST FAILED (pre-existing runtime bug — fix it and emit `bug_meta`!):\n{pt_out[:900]}\n\n"
+                    f"Untouched mypy --strict errors:\n{my_out[:900]}\n\n"
+                    f"=== NUMBERED {src_rel} ===\n{num_src}\n\n"
                     f"=== {test_rel} ===\n```python\n{test_txt}\n```"
                 ),
             },
         ]
+        prio = 10 + seq
         ok, content, _, _, _ = await llm_complete(
             sem, stats, "A_typing", client, base_url, model_id, msgs,
-            thinking=False, max_tokens=2560, temperature=0.0, seed=7400 + seq,
+            thinking=False, max_tokens=1536, temperature=0.0, seed=7400 + seq, priority=prio,
         )
-        results_map[seq] = _extract_code_and_bug_meta(content) if ok else (src_txt, {})
+        patched_code: str | None = None
+        meta: dict[str, str] = {}
+        if ok:
+            patch = _extract_json_obj(content)
+            if patch is not None:
+                bm = patch.get("bug_meta") or patch.get("_bug_meta")
+                if isinstance(bm, dict):
+                    meta = {str(k): str(v) for k, v in bm.items()}
+                patched_code = _apply_structured_patch(src_txt, patch)
+        results_map[seq] = (patched_code if patched_code is not None else src_txt, meta)
         ready_events[seq].set()
 
-    async def _producer() -> None:
-        # Process first 2 items gently while B/C/D synthesize, then fan out across all slots!
-        in_flight: list[asyncio.Task[None]] = []
-        for idx, ((seq, src_rel, test_rel), (has_bug, pt_out, my_out)) in enumerate(zip(queue, prechecks)):
-            if idx < 2:
-                await _generate_one(seq, src_rel, test_rel, has_bug, pt_out, my_out)
-            else:
-                in_flight.append(asyncio.create_task(_generate_one(seq, src_rel, test_rel, has_bug, pt_out, my_out)))
-                if len(in_flight) >= 4:
-                    done_set, pending_set = await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
-                    in_flight = list(pending_set)
-        if in_flight:
-            await asyncio.gather(*in_flight)
+    async def _gen_clean_batch(batch: list[tuple[int, str, str, str]]) -> None:
+        min_seq = min(item[0] for item in batch)
+        orig_by_seq: dict[int, str] = {}
+        parts: list[str] = []
+        for seq, src_rel, test_rel, my_out in batch:
+            src_txt = (ws / src_rel).read_text(encoding="utf-8")
+            orig_by_seq[seq] = src_txt
+            num_src = "\n".join(f"{i + 1}: {ln}" for i, ln in enumerate(src_txt.splitlines()))
+            parts.append(f"### SEQ `{seq}` (`{src_rel}`)\n{num_src}")
+        msgs = [
+            {"role": "system", "content": sys_patch_batch},
+            {"role": "user", "content": "\n\n".join(parts)},
+        ]
+        prio = 10 + min_seq
+        ok, content, _, _, _ = await llm_complete(
+            sem, stats, "A_typing", client, base_url, model_id, msgs,
+            thinking=False, max_tokens=1024 * len(batch), temperature=0.0, seed=7450 + min_seq, priority=prio,
+        )
+        parsed = _extract_json_obj(content) if ok else None
+        for seq, src_rel, _, _ in batch:
+            patched_code: str | None = None
+            if parsed is not None:
+                mod_patch = parsed.get(str(seq)) or parsed.get(src_rel) or parsed.get(Path(src_rel).name)
+                if isinstance(mod_patch, dict):
+                    patched_code = _apply_structured_patch(orig_by_seq[seq], mod_patch)
+            results_map[seq] = (patched_code if patched_code is not None else orig_by_seq[seq], {})
+            ready_events[seq].set()
 
-    prod_task = asyncio.create_task(_producer())
+    # Build work items: group clean modules in seq order (chunk size = clean_batch_size), keep buggy modules 1-per-call!
+    clean_buf: list[tuple[int, str, str, str]] = []
+    prod_tasks: list[asyncio.Task[None]] = []
+    bsz = max(1, int(clean_batch_size))
+    for (seq, src_rel, test_rel), (has_bug, pt_out, my_out) in zip(queue, prechecks):
+        if has_bug:
+            prod_tasks.append(asyncio.create_task(_gen_buggy_one(seq, src_rel, test_rel, pt_out, my_out)))
+        else:
+            clean_buf.append((seq, src_rel, test_rel, my_out))
+            if len(clean_buf) >= bsz:
+                prod_tasks.append(asyncio.create_task(_gen_clean_batch(list(clean_buf))))
+                clean_buf.clear()
+    if clean_buf:
+        prod_tasks.append(asyncio.create_task(_gen_clean_batch(list(clean_buf))))
 
-    # Step 3: Commit strictly sequentially in exact seq=1..25 order (escalating to repair ONLY on failure!)
+    # Step 3: Commit strictly sequentially in exact seq=1..25 order (1 module per [SOAK-XXXX], escalate on failure!)
     for (seq, src_rel, test_rel), (has_bug, pt_out, my_out) in zip(queue, prechecks):
         await ready_events[seq].wait()
         code, bug_meta = results_map[seq]
@@ -973,6 +1229,7 @@ async def run_track_a_turbo(
         orig_src = src_path.read_text(encoding="utf-8")
 
         committed_this = False
+        err_msg = ""
         for retry in range(4):
             forb = _check_forbidden_typing(code)
             if not forb:
@@ -992,17 +1249,19 @@ async def run_track_a_turbo(
             else:
                 err_msg = f"Forbidden typing shortcut detected: {forb}. Remove Any / type: ignore / cast."
 
-            # Repair loop (fast try 1 & 2, escalate to thinking=True on try 3)
+            # Surgical per-module repair (retry=0 fast, retry>=1 bounded thinking_budget=768..1024, priority=0!)
             stats.escalations += 1
             stats.per_track["A_typing"]["escalations"] += 1
-            use_think = retry >= 2
+            use_think = retry >= 1
+            tb = (thinking_budget if retry == 1 else min(1024, max(thinking_budget, 1024))) if use_think else None
             fix_msgs = [
-                {"role": "system", "content": sys_prompt},
+                {"role": "system", "content": sys_repair_full},
                 {
                     "role": "user",
                     "content": (
                         f"Your previous `{src_rel}` failed verification:\n{err_msg[:1500]}\n\n"
                         f"Original untouched pytest status: {'FAILED' if has_bug else 'PASSED'}\n"
+                        f"=== Original Untouched {src_rel} ===\n```python\n{orig_src}\n```\n\n"
                         f"=== Previous Attempt ===\n```python\n{code}\n```\n\n"
                         f"=== {test_rel} ===\n```python\n{test_txt}\n```\n"
                         "Return the fixed full ```python module."
@@ -1011,7 +1270,9 @@ async def run_track_a_turbo(
             ]
             ok, content, _, _, _ = await llm_complete(
                 sem, stats, "A_typing", client, base_url, model_id, fix_msgs,
-                thinking=use_think, max_tokens=8192 if use_think else 2560, temperature=0.0, seed=7500 + seq * 10 + retry,
+                thinking=use_think, thinking_budget=tb,
+                max_tokens=3072 if use_think else 2048, temperature=0.1 if retry >= 2 else 0.0,
+                seed=7500 + seq * 10 + retry, priority=0,
             )
             if ok:
                 new_code, new_meta = _extract_code_and_bug_meta(content)
@@ -1021,17 +1282,16 @@ async def run_track_a_turbo(
 
         if not committed_this:
             src_path.write_text(orig_src, encoding="utf-8")
-            print(f"[v0.7 A_typing ABORT] Failed on seq={seq} ({src_rel}) after 4 retries: {err_msg[:200]}", flush=True)
+            print(f"[v0.7.3 A_typing ABORT] Failed on seq={seq} ({src_rel}) after 4 retries: {err_msg[:200]}", flush=True)
             break
 
-    prod_task.cancel()
-    try:
-        await prod_task
-    except asyncio.CancelledError:
-        pass
+    for t in prod_tasks:
+        if not t.done():
+            t.cancel()
+    await asyncio.gather(*prod_tasks, return_exceptions=True)
 
     wall_a = round(time.perf_counter() - t0, 2)
-    print(f"[v0.7 TRACK DONE] A_typing: wall={wall_a}s calls={stats.per_track['A_typing']}", flush=True)
+    print(f"[v0.7.3 TRACK DONE] A_typing: wall={wall_a}s calls={stats.per_track['A_typing']}", flush=True)
     return {"track": "A_typing", "wall_s": wall_a}
 
 
@@ -1065,10 +1325,11 @@ async def main_async(args: argparse.Namespace) -> None:
         )
         r.raise_for_status()
 
-        sem = asyncio.Semaphore(args.concurrency)
+        sem = PrioritySemaphore(args.concurrency)
         stats = SlotPoolStats()
         telemetry_samples: list[dict[str, Any]] = []
         t0 = time.perf_counter()
+        stats.t0 = t0
 
         try:
             r0, r1 = await asyncio.gather(_probe_spark(args.rank0_ssh, args.api_port), _probe_spark(args.rank1_ssh, None))
@@ -1092,18 +1353,28 @@ async def main_async(args: argparse.Namespace) -> None:
                     pass
 
         mon_task = asyncio.create_task(_mon())
-        print(f"[v0.7 TURBO START] {args.items_per_track} items x 4 tracks = {args.items_per_track*4} items (c={args.concurrency} shared pool, seed={args.seed})")
+        print(
+            f"[v0.7.3 TURBO START] {args.items_per_track} items x 4 tracks = {args.items_per_track*4} items "
+            f"(c={args.concurrency} PriorityPool, a_batch={args.a_clean_batch_size}, think_budget={args.thinking_budget}, seed={args.seed})",
+            flush=True,
+        )
 
-        # Give B/C/D a 0.2s head-start on the semaphore so their 3 single-shot synthesis calls aren't queued behind 25 A_typing tasks!
-        async def _delayed_a() -> dict[str, Any]:
-            await asyncio.sleep(0.25)
-            return await run_track_a_turbo(Path(gts["A_typing"]["workspace"]), args.items_per_track, sem, stats, client, args.url, model_id)
-
+        # PrioritySemaphore gives B/C/D synthesis & judges priority=0 while Track A starts immediately at priority=10+seq!
         results = await asyncio.gather(
             run_track_b_turbo(Path(gts["B_etl"]["workspace"]), args.items_per_track, sem, stats, client, args.url, model_id),
             run_track_c_turbo(Path(gts["C_doc_pdf"]["workspace"]), args.items_per_track, sem, stats, client, args.url, model_id),
             run_track_d_turbo(Path(gts["D_ops_forensics"]["workspace"]), args.items_per_track, sem, stats, client, args.url, model_id),
-            _delayed_a(),
+            run_track_a_turbo(
+                Path(gts["A_typing"]["workspace"]),
+                args.items_per_track,
+                sem,
+                stats,
+                client,
+                args.url,
+                model_id,
+                clean_batch_size=args.a_clean_batch_size,
+                thinking_budget=args.thinking_budget,
+            ),
         )
         wall_total = round(time.perf_counter() - t0, 2)
         stop_ev.set()
@@ -1221,13 +1492,17 @@ async def main_async(args: argparse.Namespace) -> None:
                         "think_calls": stats.think_calls,
                         "judge_calls": stats.judge_calls,
                         "judge_rejections": stats.judge_rejections,
+                        "prompt_tokens": stats.prompt_tokens,
+                        "cached_tokens": stats.cached_tokens,
                         "completion_tokens": stats.completion_tokens,
+                        "reasoning_tokens": stats.reasoning_tokens,
                         "peak_prompt_tokens": stats.peak_prompt_tokens,
                         "http_errors": stats.http_errors,
                         "truncations": stats.truncations,
                         "escalations": stats.escalations,
                         "per_track": stats.per_track,
                     },
+                    "call_trace": stats.call_trace,
                     "tracks": {t: {"wall_s": res_by_track[t]["wall_s"], "oracle": oracles[t]} for t in TRACK_ORDER},
                     "telemetry": tel,
                 },
@@ -1251,6 +1526,8 @@ def main() -> None:
     p.add_argument("--out-dir", default="results/dsv41_v07_turbo")
     p.add_argument("--items-per-track", type=int, default=25)
     p.add_argument("--concurrency", type=int, default=4)
+    p.add_argument("--a-clean-batch-size", type=int, default=3)
+    p.add_argument("--thinking-budget", type=int, default=768)
     p.add_argument("--seed", type=int, default=20261215)
     args = p.parse_args()
     asyncio.run(main_async(args))
